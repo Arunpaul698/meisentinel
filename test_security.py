@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import main  # noqa: E402
 import rag  # noqa: E402
+import remediation  # noqa: E402
 
 APP_DIR = os.path.dirname(os.path.abspath(main.__file__))
 
@@ -228,6 +229,48 @@ class TestCors(unittest.TestCase):
             main.parse_cors_origins("https://a.example/, *, null, https://*.b.example, http://localhost:5500"),
             ["https://a.example", "http://localhost:5500"],
         )
+
+
+
+class TestRemediationSecretRedaction(unittest.TestCase):
+    """The caller's GitHub token must never reach status messages or logs."""
+
+    TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+    def test_redact_secrets(self):
+        r = remediation.redact_secrets
+        self.assertNotIn(self.TOKEN, r(f"https://x-access-token:{self.TOKEN}@github.com/o/r.git"))
+        self.assertNotIn("sekrit", r("https://user:sekrit@github.com/o/r"))
+        self.assertNotIn(self.TOKEN, r(f"token {self.TOKEN} rejected"))
+        self.assertNotIn("custom-opaque-tok", r("bad custom-opaque-tok", "custom-opaque-tok"))
+        self.assertEqual(r("plain message"), "plain message")
+
+    def test_clone_failure_does_not_leak_token(self):
+        leaky = (f"fatal: unable to access 'https://x-access-token:{self.TOKEN}"
+                 f"@github.com/o/r.git/': The requested URL returned error: 403")
+        sid = "redact-test"
+        with patch.object(remediation, "run_git_command",
+                          new=AsyncMock(return_value=(128, "", leaky))), \
+             self.assertLogs("meisentis.remediation", level="ERROR") as logs:
+            import asyncio
+            asyncio.run(remediation.execute_remediation_pipeline(
+                sid, "https://github.com/o/r", "requirements.txt", self.TOKEN))
+        status = remediation.REMEDIATION_STATUS.pop(sid)
+        self.assertEqual(status["status"], "failed")
+        self.assertNotIn(self.TOKEN, status["message"])
+        self.assertNotIn(self.TOKEN, "\n".join(logs.output))
+
+    def test_crash_does_not_leak_token(self):
+        sid = "redact-crash"
+        with patch.object(remediation, "run_git_command",
+                          new=AsyncMock(side_effect=RuntimeError(f"boom {self.TOKEN}"))), \
+             self.assertLogs("meisentis.remediation", level="ERROR") as logs:
+            import asyncio
+            asyncio.run(remediation.execute_remediation_pipeline(
+                sid, "https://github.com/o/r", "requirements.txt", self.TOKEN))
+        status = remediation.REMEDIATION_STATUS.pop(sid)
+        self.assertNotIn(self.TOKEN, status["message"])
+        self.assertNotIn(self.TOKEN, "\n".join(logs.output))
 
 
 if __name__ == "__main__":
