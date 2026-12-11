@@ -120,6 +120,13 @@ class SCAResult(BaseModel):
     score_contribution: int = Field(0, description="0-100 contribution to the blended risk score")
 
 
+class SecretsScanResult(BaseModel):
+    """gitleaks secret detection. Secret values are never included."""
+    status: str = Field(..., description="ok | unavailable | disabled | timeout | error")
+    findings: list[ScanFinding] = Field(default_factory=list)
+    score_contribution: int = Field(0, description="0-100 sub-score")
+
+
 RiskTier = Literal["GREEN", "YELLOW", "RED", "INCONCLUSIVE"]
 Verdict = Literal["LOW", "MEDIUM", "HIGH", "INCONCLUSIVE"]
 
@@ -171,6 +178,7 @@ class FileScanResponse(AssessmentFields):
     threat_intel: ThreatIntelResult
     code_signing: Optional[CodeSigningResult] = None
     sca: Optional[SCAResult] = None
+    secrets: Optional[SecretsScanResult] = None
     summary: str = Field(
         ...,
         description=(
@@ -181,7 +189,7 @@ class FileScanResponse(AssessmentFields):
     )
     dimensions_run: list[str] = Field(
         ...,
-        description="Dimensions that ran: virustotal | threat_intel | static_analysis | code_signing | sca",
+        description="Dimensions that ran: virustotal | threat_intel | static_analysis | code_signing | sca | secrets",
     )
     vt_note: Optional[str] = Field(
         None,

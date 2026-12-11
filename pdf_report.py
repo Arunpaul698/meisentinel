@@ -109,6 +109,10 @@ def _dim_status(data, dtype: str):
     if data is None:
         return "SKIPPED", C_MUTED
 
+    # A provider that failed must never be shown as CLEAN.
+    if isinstance(data, dict) and data.get("status") in ("error", "unavailable", "timeout", "disabled", "blocked"):
+        return "UNAVAILABLE — " + str(data.get("status")).upper(), C_MUTED
+
     if dtype == "vt":
         total = sum(data.values()) or 1
         mal   = data.get("malicious",  0)
@@ -186,6 +190,7 @@ def generate_pdf(scan_data: dict) -> bytes:
     summary = strip_markup(scan_data.get("summary", "No summary available."))
     sha256  = scan_data.get("sha256", "")
     stats   = scan_data.get("vt_stats",        {}) or {}
+    vt_status = scan_data.get("vt_status")
     static  = scan_data.get("static_analysis")
     threat  = scan_data.get("threat_intel")    or {}
     signing = scan_data.get("code_signing")
@@ -318,11 +323,19 @@ def generate_pdf(scan_data: dict) -> bytes:
         ("5", "SCA / CVE Scan",  "OSV database · package manifest lookup",   "sca",     sca),
         ("6", "Threat Intel",    "MalwareBazaar · ThreatFox · URLhaus",      "threat",  threat),
     ]
+    if scan_data.get("secrets") is not None:
+        dims.append(("S", "Secrets",     "gitleaks credential detection",      "secrets", scan_data["secrets"]))
+    if scan_data.get("nuclei") is not None:
+        dims.append(("N", "Nuclei",      "Exposure & misconfiguration checks", "nuclei",  scan_data["nuclei"]))
 
     row_h = 8.5 * mm
     for i, (num, name, sub, dtype, data) in enumerate(dims):
         ry = dim_top - 8 * mm - i * (row_h + 1)
-        status_txt, status_col = _dim_status(data, dtype)
+        if dtype == "vt" and vt_status not in (None, "ok"):
+            status_txt = "NOT KNOWN TO VT" if vt_status == "unknown" else f"UNAVAILABLE — {str(vt_status).upper()}"
+            status_col = C_MUTED
+        else:
+            status_txt, status_col = _dim_status(data, dtype)
         sc = _dim_score(data, dtype, stats)
 
         draw_rect(c, PAD, ry, cw, row_h, fill=C_SURFACE, stroke=C_BORDER)
@@ -362,7 +375,12 @@ def generate_pdf(scan_data: dict) -> bytes:
     # ════════════════════════════════════════════════════════════════════════
     verdict_top = dim_bottom - 2 * mm
 
-    if score >= 70:
+    if inconclusive:
+        vtext  = "INCONCLUSIVE — MANUAL REVIEW"
+        vdesc  = "Security providers failed or returned no usable evidence. Not cleared — re-scan or review manually."
+        vcol   = C_MUTED
+        vfill  = "#14171a"
+    elif score >= 70:
         vtext  = "HIGH-RISK — ESCALATED"
         vdesc  = "Flagged immediately. Specialist team notified. Manual deep-dive required."
         vcol   = C_DANGER
