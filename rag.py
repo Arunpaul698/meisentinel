@@ -10,6 +10,13 @@ import re
 import tempfile
 from typing import Optional
 
+VECTOR_MIN_SCORE = 0.50
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+_STOPWORDS = frozenset("""
+the and for with that this from are was were has have had not but you your our their its
+what which who how why when where can could should would will into about any all been
+""".split())
+
 # Setup logger
 logger = logging.getLogger("meisentis.rag")
 logger.setLevel(logging.INFO)
@@ -197,7 +204,7 @@ class RagSystem:
                 logger.error(f"Gemini embedding call failed: {e}")
 
         # 3. Fallback: print warning and return a dummy deterministic representation
-        logger.warning("No embedding API keys configured (GEMINI_API_KEY or OPENAI_API_KEY). RAG queries will return empty.")
+        logger.warning("No embedding API keys configured (GEMINI_API_KEY or OPENAI_API_KEY). RAG queries will use keyword search.")
         return []
 
     def chunk_text(self, text: str, max_chars: int = 1200, overlap: int = 200) -> list[str]:
@@ -310,57 +317,85 @@ class RagSystem:
         `tenants` is required: callers must state whose data they may see
         (typically [caller_tenant, "global"]). Quarantined chunks are never
         returned.
+
+        Vector similarity is tried first. If it yields nothing (no embedding
+        provider, embedding call failed, or no chunk above the threshold), a
+        keyword search over the same trusted, tenant-filtered chunks is used
+        instead and a log line records that the fallback fired. Each result
+        carries "match": "vector" | "keyword".
         """
         where, params = self._tenant_filter(tenants)
         query = (query or "")[:MAX_QUERY_CHARS]
         limit = max(1, min(int(limit or 3), 10))
         query_vector = await self.get_embedding(query)
-        if not query_vector:
-            return []
 
-        results = []
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            cursor.execute(
+            rows = conn.execute(
                 "SELECT id, title, content, metadata, embedding, tenant_id, doc_id, source, "
                 f"ingested_by, content_sha256, created_at FROM rag_chunks WHERE trusted = 1 AND {where}",
                 params,
-            )
-            rows = cursor.fetchall()
+            ).fetchall()
 
+        results = []
+        if query_vector:
             for row in rows:
                 try:
                     stored_vector = json.loads(row["embedding"])
                 except Exception:
                     continue
-                
                 if not stored_vector:
                     continue
-
                 similarity = self._cosine_similarity(query_vector, stored_vector)
-                
-                # Minimum score threshold
-                if similarity >= 0.50:
-                    results.append({
-                        "id": row["id"],
-                        "title": row["title"],
-                        "content": row["content"],
-                        "metadata": json.loads(row["metadata"]),
-                        "score": round(similarity, 4),
-                        "provenance": {
-                            "tenant_id": row["tenant_id"],
-                            "doc_id": row["doc_id"],
-                            "source": row["source"],
-                            "ingested_by": row["ingested_by"],
-                            "content_sha256": row["content_sha256"],
-                            "created_at": row["created_at"],
-                        },
-                    })
+                if similarity >= VECTOR_MIN_SCORE:
+                    results.append(self._result(row, similarity, "vector"))
 
-        # Sort by similarity score descending
+        if not results:
+            reason = "no query embedding" if not query_vector else "no vector match"
+            results = self._keyword_search(query, rows)
+            # Never log the query text itself: it may contain sensitive data.
+            logger.info("RAG keyword fallback used (%s): %d candidate chunks, %d hits, tenants=%s",
+                        reason, len(rows), len(results), ",".join(params))
+
         results.sort(key=lambda x: x["score"], reverse=True)
         return results[:limit]
+
+    @staticmethod
+    def _terms(text: str) -> set[str]:
+        return {t for t in _TOKEN_RE.findall((text or "").lower())
+                if len(t) >= 3 and t not in _STOPWORDS}
+
+    def _keyword_search(self, query: str, rows) -> list[dict]:
+        """Score chunks by the share of distinct query terms they contain."""
+        q_terms = self._terms(query)
+        if not q_terms:
+            return []
+        hits = []
+        for row in rows:
+            doc_terms = self._terms(f"{row['title']} {row['content']}")
+            matched = len(q_terms & doc_terms)
+            if matched:
+                hits.append(self._result(row, matched / len(q_terms), "keyword"))
+        return hits
+
+    @staticmethod
+    def _result(row, score: float, match: str) -> dict:
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "content": row["content"],
+            "metadata": json.loads(row["metadata"]),
+            "score": round(score, 4),
+            "match": match,
+            "provenance": {
+                "tenant_id": row["tenant_id"],
+                "doc_id": row["doc_id"],
+                "source": row["source"],
+                "ingested_by": row["ingested_by"],
+                "content_sha256": row["content_sha256"],
+                "created_at": row["created_at"],
+            },
+        }
 
     def get_stats(self, tenants: list[str]) -> dict:
         """Returns storage metrics for the given tenants' data."""
