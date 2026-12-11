@@ -271,9 +271,13 @@ These deserve a slow re-read before any change:
   >32 MB falls back to hash-only VT lookup).
 - Touch `Meisentis Landing Page _Standalone_.html` — legacy standalone
   export, not part of the live frontend.
-- Tighten CORS away from `allow_origins=["*"]` without first confirming —
-  it's wide-open today by design (public scan tool), but worth a
-  conversation if that ever changes.
+- Reintroduce a CORS wildcard. CORS is an explicit origin allowlist
+  (`MEISENTIS_CORS_ORIGINS`, default meisentis.com + www); `*` and `null`
+  are rejected by `parse_cors_origins`. Adding origins is a config change.
+- Remove `_require_admin_token` from the `/scan/remediate*` endpoints, or
+  make it fail open when `MEISENTIS_ADMIN_TOKEN` is unset.
+- Widen `PUBLIC_FRONTEND_FILES` (static mount allowlist) to anything that
+  isn't a public frontend asset. The app root contains source and `.git`.
 
 ## Known issues / debt (don't silently fix — flag and ask)
 

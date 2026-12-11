@@ -183,5 +183,52 @@ class TestExistingAuthFlows(unittest.TestCase):
             pipe.assert_not_called()
 
 
+
+class TestCors(unittest.TestCase):
+    """CORS uses an explicit origin allowlist, never a wildcard."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def _preflight(self, origin, path="/scan/remediate"):
+        return self.client.options(path, headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        })
+
+    def test_no_wildcard_configured(self):
+        self.assertNotIn("*", main.CORS_ALLOWED_ORIGINS)
+
+    def test_allowlisted_origin_allowed(self):
+        for origin in ["https://meisentis.com", "https://www.meisentis.com"]:
+            with self.subTest(origin=origin):
+                r = self._preflight(origin)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.headers.get("access-control-allow-origin"), origin)
+                r = self.client.get("/health", headers={"Origin": origin})
+                self.assertEqual(r.headers.get("access-control-allow-origin"), origin)
+
+    def test_non_allowlisted_origin_blocked(self):
+        for origin in ["https://evil.example", "null", "https://meisentis.com.evil.example",
+                       "http://meisentis.com"]:
+            with self.subTest(origin=origin):
+                r = self._preflight(origin)
+                self.assertNotEqual(r.status_code, 200)
+                self.assertIsNone(r.headers.get("access-control-allow-origin"))
+                r = self.client.get("/health", headers={"Origin": origin})
+                self.assertIsNone(r.headers.get("access-control-allow-origin"))
+
+    def test_parse_rejects_wildcards(self):
+        self.assertEqual(main.parse_cors_origins("*"), list(main.DEFAULT_CORS_ORIGINS))
+        self.assertEqual(main.parse_cors_origins(""), list(main.DEFAULT_CORS_ORIGINS))
+        self.assertEqual(main.parse_cors_origins(None), list(main.DEFAULT_CORS_ORIGINS))
+        self.assertEqual(
+            main.parse_cors_origins("https://a.example/, *, null, https://*.b.example, http://localhost:5500"),
+            ["https://a.example", "http://localhost:5500"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

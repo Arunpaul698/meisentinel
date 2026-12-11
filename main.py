@@ -4,6 +4,7 @@ import hashlib
 import httpx
 import asyncio
 import json
+import logging
 import tempfile
 import shutil
 import secrets
@@ -33,11 +34,39 @@ from mcp_models import (
 app = FastAPI(title="SSA Agent MVP")
 rag_system = RagSystem()
 
+_cors_logger = logging.getLogger("meisentis.cors")
+
+DEFAULT_CORS_ORIGINS = ("https://meisentis.com", "https://www.meisentis.com")
+
+
+def parse_cors_origins(raw: Optional[str]) -> list[str]:
+    """Parse MEISENTIS_CORS_ORIGINS (comma-separated) into an explicit allowlist.
+
+    Wildcards are rejected: browsers must never be able to call this API from
+    arbitrary sites. Empty/unset → DEFAULT_CORS_ORIGINS.
+    """
+    if not raw or not raw.strip():
+        return list(DEFAULT_CORS_ORIGINS)
+    origins = []
+    for o in raw.split(","):
+        o = o.strip().rstrip("/")
+        if not o:
+            continue
+        if "*" in o or o.lower() == "null":
+            _cors_logger.warning("Ignoring disallowed CORS origin entry %r", o)
+            continue
+        origins.append(o)
+    return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+CORS_ALLOWED_ORIGINS = parse_cors_origins(os.getenv("MEISENTIS_CORS_ORIGINS"))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 VIRUSTOTAL_API_KEY   = os.getenv("VIRUSTOTAL_API_KEY",   "")
