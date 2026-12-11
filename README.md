@@ -121,7 +121,7 @@ API docs at: `http://localhost:8000/docs`
 |--------|----------|-------------|
 | POST | `/scan/file` | Scan a file upload |
 | POST | `/scan/url` | Scan a URL |
-| POST | `/report/pdf` | Generate PDF report |
+| POST | `/report/pdf` | Generate PDF report for a completed scan (`{"assessment_id": "..."}`) |
 | GET | `/health` | Health check |
 
 ---
