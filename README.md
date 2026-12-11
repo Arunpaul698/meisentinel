@@ -46,11 +46,14 @@ Submit any file or URL. Meisentis scans it across 70+ antivirus engines, scores 
 
 ## Risk Score Routing
 
-| Score | Label | Action |
+Higher score = riskier. See SPEC.md for the formula.
+
+| Score / verdict | Label | Action |
 |-------|-------|--------|
-| 85–100 | LOW RISK | Auto-resolved, ticket closed |
-| 50–84 | MEDIUM RISK | Assigned to analyst with full draft report |
-| 0–49 | HIGH RISK | Flagged immediately, specialist notified |
+| 70–100 | HIGH RISK | Flagged immediately, specialist notified |
+| 35–69 | MEDIUM RISK | Assigned to analyst with full draft report |
+| 0–34 | LOW RISK | Auto-resolved (only when VirusTotal returned usable evidence) |
+| INCONCLUSIVE | INCONCLUSIVE | Providers failed or returned nothing usable — manual review, never auto-resolved |
 
 ---
 
