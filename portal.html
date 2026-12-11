@@ -775,14 +775,19 @@
   /* ── Download PDF ────────────────────────────────────────────── */
   async function downloadPDF() {
     if (!lastScanData) return;
+    if (!lastScanData.assessment_id) {
+      alert('This result can no longer be exported. Please re-run the scan to download a PDF report.');
+      return;
+    }
     const btn = document.getElementById('pdf-btn');
     btn.textContent = 'Generating…'; btn.disabled = true;
     try {
       const resp = await fetch(`${BACKEND}/report/pdf`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(lastScanData)
+        body: JSON.stringify({ assessment_id: lastScanData.assessment_id })
       });
+      if (resp.status === 404) throw new Error('report expired — please re-run the scan');
       if (!resp.ok) throw new Error('PDF generation failed');
       const blob = await resp.blob();
       const a = document.createElement('a');

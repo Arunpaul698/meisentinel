@@ -28,6 +28,7 @@ import rag  # noqa: E402
 import remediation  # noqa: E402
 import identity  # noqa: E402
 import ratelimit  # noqa: E402
+import assessments  # noqa: E402
 
 REAL_LLM_SUMMARY = main.llm_summary
 
@@ -575,6 +576,89 @@ class TestVirusTotalHashOnlyDefault(unittest.TestCase):
         coro.close()
         self.assertEqual(mode, "hash_lookup")
         self.mocks["vt_scan_file"].assert_not_called()
+
+
+
+class TestServerSidePdf(unittest.TestCase):
+    """/report/pdf renders stored assessments only, scoped to the caller."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        self.mocks = _mock_scan_providers(self)
+        main.ASSESSMENTS.clear()
+        identity.configure_api_keys("acme:acme-key-0123456789abcdef,globex:globex-key-0123456789abcdef")
+        self.addCleanup(identity.configure_api_keys, os.getenv("MEISENTIS_API_KEYS"))
+
+    def _scan(self, headers):
+        r = self.client.post("/scan/url", data={"url": "https://example.com"}, headers=headers)
+        self.assertEqual(r.status_code, 200)
+        return _last_json(r)["assessment_id"]
+
+    def _pdf(self, aid, headers=None, extra=None):
+        return self.client.post("/report/pdf", json={"assessment_id": aid, **(extra or {})},
+                                headers=headers or {})
+
+    def test_pdf_from_stored_assessment(self):
+        me = {"X-Forwarded-For": "203.0.113.50"}
+        aid = self._scan(me)
+        r = self._pdf(aid, me)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers["content-type"], "application/pdf")
+        self.assertTrue(r.content.startswith(b"%PDF"))
+
+    def test_client_scan_json_rejected(self):
+        forged = {"target": "invoice.exe", "risk_score": 0, "risk_label": "LOW RISK",
+                  "summary": "Totally safe", "vt_stats": {}}
+        r = self.client.post("/report/pdf", json=forged)
+        self.assertEqual(r.status_code, 422)
+        aid = self._scan({})
+        self.assertEqual(self._pdf(aid, extra={"risk_score": 0}).status_code, 422)
+
+    def test_unknown_id_404(self):
+        self.assertEqual(self._pdf("x" * 32).status_code, 404)
+
+    def test_other_anonymous_client_cannot_read(self):
+        aid = self._scan({"X-Forwarded-For": "203.0.113.51"})
+        self.assertEqual(self._pdf(aid, {"X-Forwarded-For": "203.0.113.52"}).status_code, 404)
+
+    def test_tenant_isolation(self):
+        acme = {"X-API-Key": "acme-key-0123456789abcdef"}
+        aid = self._scan(acme)
+        self.assertEqual(self._pdf(aid, {"X-API-Key": "globex-key-0123456789abcdef"}).status_code, 404)
+        self.assertEqual(self._pdf(aid, {}).status_code, 404)  # anonymous
+        # same tenant from another IP is fine
+        self.assertEqual(self._pdf(aid, {**acme, "X-Forwarded-For": "198.51.100.1"}).status_code, 200)
+
+    def test_content_disposition_sanitized(self):
+        ident = identity.Identity("anonymous", False, "anon:x")
+        aid = main.ASSESSMENTS.put(ident, {"target": 'evil"\r\nX-Injected: 1.exe', "risk_score": 1,
+                                           "vt_stats": {}, "summary": "s"})
+        # Call the endpoint function directly with the owning identity.
+        import asyncio
+        resp = asyncio.run(main.export_pdf(main.PdfReportRequest(assessment_id=aid), ident))
+        cd = resp.headers["content-disposition"]
+        self.assertNotIn("\r", cd)
+        self.assertNotIn("\n", cd)
+        self.assertEqual(cd.count('"'), 2)
+
+    def test_store_ttl_and_capacity(self):
+        t = [0.0]
+        store = assessments.AssessmentStore(ttl_s=10, max_items=2, clock=lambda: t[0])
+        ident = identity.Identity("acme", True, "tenant:acme")
+        a = store.put(ident, {"n": 1})
+        b = store.put(ident, {"n": 2})
+        c = store.put(ident, {"n": 3})
+        self.assertIsNone(store.get(a, ident))           # evicted by capacity
+        self.assertEqual(store.get(c, ident), {"n": 3})
+        t[0] = 11.0
+        self.assertIsNone(store.get(b, ident))           # expired
+        # returned data is a copy
+        d = store.put(ident, {"n": 4})
+        store.get(d, ident)["n"] = 99
+        self.assertEqual(store.get(d, ident), {"n": 4})
 
 
 if __name__ == "__main__":

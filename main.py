@@ -18,7 +18,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Sec
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from pdf_report import generate_pdf
 from static_analysis import analyze_static
 from threat_intel import lookup_hash, lookup_url
@@ -28,6 +28,7 @@ from remediation import execute_remediation_pipeline, REMEDIATION_STATUS
 from rag import RagSystem
 from identity import Identity, get_identity
 from ratelimit import SlidingWindowLimiter, DailyBudget, env_int
+from assessments import AssessmentStore
 from mcp_models import (
     VTStats, ScanFinding, CVEFinding,
     StaticAnalysisResult, ThreatIntelResult, CodeSigningResult, SCAResult,
@@ -131,6 +132,8 @@ RATE_LIMITS: dict[str, tuple[int, int]] = {
              env_int("MEISENTIS_KEY_SCANS_PER_MIN", 30)),
     "upload_chunk": (env_int("MEISENTIS_ANON_CHUNKS_PER_MIN", 120),
                      env_int("MEISENTIS_KEY_CHUNKS_PER_MIN", 600)),
+    "report": (env_int("MEISENTIS_ANON_REPORTS_PER_MIN", 10),
+               env_int("MEISENTIS_KEY_REPORTS_PER_MIN", 60)),
 }
 # Daily caps: (anonymous per IP, per API-key tenant, global)
 VT_DAILY_CAPS = (env_int("MEISENTIS_ANON_VT_PER_DAY", 20),
@@ -560,6 +563,16 @@ async def _stream_json(coro) -> StreamingResponse:
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+# Completed web scans, kept so /report/pdf renders server-produced data only.
+_ASSESSMENT_TTL = 3600  # 1 hour, like _WS_SESSION_TTL
+ASSESSMENTS = AssessmentStore(ttl_s=_ASSESSMENT_TTL, max_items=1000)
+
+
+def _store_assessment(ident: Identity, result: dict) -> dict:
+    result["assessment_id"] = ASSESSMENTS.put(ident, result)
+    return result
+
+
 _CHUNK_DIR = Path(tempfile.gettempdir()) / "meisentinel_chunks"
 _CHUNK_DIR.mkdir(exist_ok=True)
 _VT_DIRECT_LIMIT = 32 * 1024 * 1024  # 32 MB — VT free API limit
@@ -669,7 +682,7 @@ async def upload_finalize(
         score        = compute_risk_score(vt_stats, static, threat, signing, sca)
         label, color = risk_label(score)
         summary      = await llm_summary(filename, vt_stats, score, static, threat, signing, sca, ident=ident)
-        return {
+        return _store_assessment(ident, {
             "target":          filename,
             "type":            "file",
             "sha256":          sha256,
@@ -684,7 +697,7 @@ async def upload_finalize(
             "summary":         summary,
             "vt_mode":         vt_mode,
             "note":            vt_note,
-        }
+        })
     return await _stream_json(_finalize_scan())
 
 
@@ -713,7 +726,7 @@ async def scan_file(
         score        = compute_risk_score(vt_stats, static, threat, signing, sca)
         label, color = risk_label(score)
         summary      = await llm_summary(filename, vt_stats, score, static, threat, signing, sca, ident=ident)
-        return {
+        return _store_assessment(ident, {
             "target":          filename,
             "type":            "file",
             "sha256":          sha256,
@@ -728,7 +741,7 @@ async def scan_file(
             "summary":         summary,
             "vt_mode":         vt_mode,
             "note":            vt_note,
-        }
+        })
     return await _stream_json(_do())
 
 
@@ -746,7 +759,7 @@ async def scan_url(
         score        = compute_risk_score(vt_stats, threat=threat)
         label, color = risk_label(score)
         summary      = await llm_summary(url, vt_stats, score, threat=threat, ident=ident)
-        return {
+        return _store_assessment(ident, {
             "target":       url,
             "type":         "url",
             "vt_stats":     vt_stats,
@@ -755,7 +768,7 @@ async def scan_url(
             "risk_label":   label,
             "risk_color":   color,
             "summary":      summary,
-        }
+        })
     return await _stream_json(_do())
 
 
@@ -877,19 +890,40 @@ def rag_stats():
     return rag_system.get_stats()
 
 
+class PdfReportRequest(BaseModel):
+    """Reports are rendered from server-stored assessments only.
+
+    Any other field (e.g. a client-built scan JSON) is rejected, so a caller
+    cannot forge a Meisentis-branded report with arbitrary scores/findings.
+    """
+    model_config = ConfigDict(extra="forbid")
+    assessment_id: str = Field(..., min_length=16, max_length=64,
+                               description="assessment_id returned by a completed scan")
+
+
+def _safe_filename_part(value: str, limit: int = 40) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value or "report")[:limit] or "report"
+
+
 @app.post("/report/pdf")
-async def export_pdf(scan_data: dict):
+async def export_pdf(
+    req: PdfReportRequest,
+    ident: Annotated[Identity, Depends(rate_limit("report"))],
+):
+    scan_data = ASSESSMENTS.get(req.assessment_id, ident)
+    if scan_data is None:
+        raise HTTPException(404, "Assessment not found or expired — re-run the scan")
     try:
         pdf_bytes = generate_pdf(scan_data)
-        target    = scan_data.get("target", "report").replace("/", "_").replace(":", "")[:40]
-        filename  = f"SSA_Report_{target}.pdf"
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-        )
-    except Exception as e:
-        raise HTTPException(500, f"PDF generation failed: {str(e)}")
+    except Exception:
+        logging.getLogger("meisentis.report").exception("PDF generation failed")
+        raise HTTPException(500, "PDF generation failed")
+    filename = f"SSA_Report_{_safe_filename_part(scan_data.get('target', 'report'))}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/health")
