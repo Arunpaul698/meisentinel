@@ -1,6 +1,8 @@
 import os
 import re
+import base64
 import shutil
+import stat
 import tempfile
 import uuid
 import logging
@@ -9,11 +11,16 @@ import traceback
 import httpx
 from typing import Optional
 
+import sandbox
 from sca import scan_sca
 
 # Set up logging
 logger = logging.getLogger("meisentis.remediation")
 logger.setLevel(logging.INFO)
+
+# Hosts the sandboxed agent may reach (TLS only). Override with
+# MEISENTIS_AGENT_EGRESS_HOSTS (comma-separated, exact names, no wildcards).
+DEFAULT_AGENT_EGRESS_HOSTS = "api.anthropic.com,registry.npmjs.org,pypi.org,files.pythonhosted.org"
 
 # A global dictionary to track session statuses in-memory
 REMEDIATION_STATUS = {}
@@ -38,37 +45,140 @@ def redact_secrets(text, *secrets: str) -> str:
     return _GH_TOKEN_RE.sub("***", text)
 
 
+_OWNER_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
+_REPO_RE = r"[A-Za-z0-9._-]{1,100}"
+_REPO_URL_RE = re.compile(rf"^https://github\.com/({_OWNER_RE})/({_REPO_RE}?)(?:\.git)?/?$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+_MAX_MANIFEST_BYTES = 1024 * 1024
+
+# Only https remotes for the real pipeline; tests may widen this.
+GIT_ALLOWED_PROTOCOLS = ("https",)
+GITHUB_REMOTE = "https://github.com/{owner}/{repo}.git"
+
+
+class RemediationInputError(ValueError):
+    pass
+
+
 def parse_github_nwo(repo_url: str) -> Optional[tuple[str, str]]:
-    """Extract owner and repository name from a GitHub URL."""
-    match = re.search(r"github\.com/([^/]+)/([^/.]+)", repo_url)
-    if match:
-        return match.group(1), match.group(2)
-    return None
+    """Extract (owner, repo) from a plain https://github.com/<owner>/<repo> URL."""
+    m = _REPO_URL_RE.match((repo_url or "").strip())
+    if not m or m.group(2) in (".", ".."):
+        return None
+    return m.group(1), m.group(2)
 
 
-async def run_git_command(args: list[str], cwd: str) -> tuple[int, str, str]:
-    """Execute a git command asynchronously as a subprocess."""
+def validate_inputs(repo_url: str, manifest_path: str, branch: str) -> tuple[str, str]:
+    """Reject anything that could inject git options or escape the checkout."""
+    nwo = parse_github_nwo(repo_url)
+    if not nwo:
+        raise RemediationInputError("repo_url must be https://github.com/<owner>/<repo>")
+    b = branch or ""
+    if (not _BRANCH_RE.match(b) or ".." in b or "//" in b or b.endswith((".lock", "/", "."))
+            or "@{" in b):
+        raise RemediationInputError("invalid branch name")
+    mp = manifest_path or ""
+    parts = mp.split("/")
+    if (not mp or mp.startswith("/") or "\\" in mp or "\x00" in mp or len(mp) > 300
+            or any(p in ("", ".", "..") for p in parts) or parts[0] == ".git"):
+        raise RemediationInputError("manifest_path must be a relative path inside the repository")
+    return nwo
+
+
+def _git_env(home: str, token: Optional[str] = None) -> dict:
+    """Minimal env for host-side git; the token travels only as an env-config header."""
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": home, "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "SSH_ASKPASS": "/bin/false",
+    }
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env.update({"GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                    "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"})
+    return env
+
+
+def _git_hardening() -> list[str]:
+    """-c options that neutralise repo-controlled config, hooks and helpers."""
+    opts = ["-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+            "-c", "core.sshCommand=/bin/false", "-c", "credential.helper=",
+            "-c", "protocol.allow=never", "-c", "submodule.recurse=false"]
+    for proto in GIT_ALLOWED_PROTOCOLS:
+        opts += ["-c", f"protocol.{proto}.allow=always"]
+    return opts
+
+
+async def run_git_command(args: list[str], cwd: str, env: Optional[dict] = None) -> tuple[int, str, str]:
+    """Execute a git command asynchronously as a subprocess (never with the server env)."""
     proc = await asyncio.create_subprocess_exec(
-        "git", *args,
+        "git", *_git_hardening(), *args,
         cwd=cwd,
+        env=env or _git_env(cwd),
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE
     )
     stdout, stderr = await proc.communicate()
-    return proc.returncode, stdout.decode().strip(), stderr.decode().strip()
+    return proc.returncode, stdout.decode(errors="replace").strip(), stderr.decode(errors="replace").strip()
 
 
-async def run_ruflo_command(instruction: str, cwd: str) -> tuple[int, str, str]:
-    """Execute the Ruflo agent run command asynchronously."""
-    # We use npx to run Ruflo in non-interactive autopilot mode
-    proc = await asyncio.create_subprocess_exec(
-        "npx", "-y", "ruflo", "run", instruction,
-        cwd=cwd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE
+def agent_egress_hosts() -> frozenset[str]:
+    return sandbox.parse_hosts(os.getenv("MEISENTIS_AGENT_EGRESS_HOSTS", DEFAULT_AGENT_EGRESS_HOSTS))
+
+
+def agent_argv(instruction: str) -> list[str]:
+    package = os.getenv("MEISENTIS_AGENT_PACKAGE", "ruflo").strip() or "ruflo"
+    return ["npx", "-y", package, "run", instruction]
+
+
+def _agent_bind_dirs(argv0: str) -> list[str]:
+    """Read-only install prefix of the agent's launcher (e.g. /opt/node22)."""
+    found = shutil.which(argv0, path=sandbox.agent_env()["PATH"] + ":" + os.environ.get("PATH", ""))
+    if not found:
+        return []
+    prefix = os.path.dirname(os.path.dirname(os.path.realpath(found)))
+    if prefix in ("/", "/usr", "/usr/local") or prefix.startswith("/usr/"):
+        return []
+    return [prefix]
+
+
+async def run_agent(instruction: str, work_tree: str) -> tuple[int, str, str]:
+    """Run the remediation agent in the sandbox. It never gets host credentials:
+    only a dedicated, separately-provisioned LLM key if one is configured."""
+    env = {}
+    agent_key = os.getenv("MEISENTIS_AGENT_ANTHROPIC_API_KEY", "")
+    if agent_key:
+        env["ANTHROPIC_API_KEY"] = agent_key
+    argv = agent_argv(instruction)
+    return await sandbox.run_sandboxed(
+        argv, work_dir=work_tree, allowed_hosts=agent_egress_hosts(), env=env,
+        timeout=sandbox_timeout(), extra_ro_binds=_agent_bind_dirs(argv[0]),
     )
-    stdout, stderr = await proc.communicate()
-    return proc.returncode, stdout.decode().strip(), stderr.decode().strip()
+
+
+def sandbox_timeout() -> int:
+    try:
+        return max(30, int(os.getenv("MEISENTIS_AGENT_TIMEOUT_S", "900")))
+    except ValueError:
+        return 900
+
+
+def _safe_manifest(tree: str, manifest_path: str) -> Optional[str]:
+    """Absolute manifest path if it is a regular file inside the tree (no symlinks)."""
+    full = os.path.join(tree, manifest_path)
+    real_tree = os.path.realpath(tree)
+    if os.path.realpath(full) != os.path.normpath(os.path.join(real_tree, manifest_path)):
+        return None  # a path component is a symlink
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_MANIFEST_BYTES:
+        return None
+    return full
 
 
 async def execute_remediation_pipeline(
@@ -78,41 +188,61 @@ async def execute_remediation_pipeline(
     github_token: str,
     branch: str = "main"
 ) -> None:
-    """Clones the repository, scans for CVEs, executes Ruflo patching, pushes, and creates a GitHub PR."""
+    """Clone, scan for CVEs, run the patching agent in the sandbox, push, open a PR.
+
+    Isolation model: git (which needs the token) runs only on the host, with
+    a hardened config and the token passed as an env-only header, never
+    written to disk. The agent runs in sandbox.run_sandboxed() against the
+    work tree only: no .git directory, no host env, no host filesystem, and
+    egress limited to MEISENTIS_AGENT_EGRESS_HOSTS. Only the manifest file is
+    committed back.
+    """
     REMEDIATION_STATUS[session_id] = {"status": "cloning", "progress": 10, "message": "Cloning repository..."}
 
     def _r(text) -> str:
         return redact_secrets(text, github_token)
-    
-    nwo = parse_github_nwo(repo_url)
-    if not nwo:
-        REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": "Invalid GitHub repository URL"}
-        return
-    owner, repo = nwo
-
-    # Format authenticated clone URL
-    auth_url = f"https://x-access-token:{github_token}@github.com/{owner}/{repo}.git"
-
-    # Create temporary workspace
-    tmp_dir = os.path.join(tempfile.gettempdir(), f"meisentis_remediate_{uuid.uuid4().hex}")
-    os.makedirs(tmp_dir, exist_ok=True)
 
     try:
-        # Clone target branch
-        code, out, err = await run_git_command(["clone", "--depth", "1", "-b", branch, auth_url, tmp_dir], tempfile.gettempdir())
+        owner, repo = validate_inputs(repo_url, manifest_path, branch)
+    except RemediationInputError as e:
+        REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": str(e)}
+        return
+    if not sandbox.available():
+        REMEDIATION_STATUS[session_id] = {
+            "status": "failed", "progress": 0,
+            "message": "Remediation is disabled: the agent sandbox is not available on this server."}
+        return
+
+    # Workspace: git metadata, work tree and git HOME are siblings; only the
+    # tree is ever exposed to the agent.
+    ws = tempfile.mkdtemp(prefix="meisentis_remediate_")
+    git_dir, tree, home = (os.path.join(ws, d) for d in ("git", "tree", "home"))
+    os.makedirs(home)
+    auth_env = _git_env(home, github_token)
+    plain_env = _git_env(home)
+    gd = [f"--git-dir={git_dir}", f"--work-tree={tree}"]
+
+    try:
+        remote = GITHUB_REMOTE.format(owner=owner, repo=repo)
+        code, out, err = await run_git_command(
+            ["clone", "--depth", "1", "--no-tags", "--single-branch", f"--branch={branch}",
+             f"--separate-git-dir={git_dir}", "--", remote, tree], ws, auth_env)
         if code != 0:
             logger.error("Clone failed: %s", _r(err))
             REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Git clone failed: {_r(err)}"}
             return
+        # Drop the gitfile so the agent cannot find or alter the git metadata.
+        gitfile = os.path.join(tree, ".git")
+        if os.path.lexists(gitfile) and not os.path.isdir(gitfile):
+            os.remove(gitfile)
 
         REMEDIATION_STATUS[session_id] = {"status": "scanning", "progress": 30, "message": "Scanning manifest for security vulnerabilities..."}
-        
-        full_manifest_path = os.path.join(tmp_dir, manifest_path)
-        if not os.path.exists(full_manifest_path):
+
+        full_manifest_path = _safe_manifest(tree, manifest_path)
+        if not full_manifest_path:
             REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Manifest file not found: {manifest_path}"}
             return
 
-        # Read and scan manifest using the SCA scanner engine
         with open(full_manifest_path, "rb") as f:
             manifest_bytes = f.read()
 
@@ -123,46 +253,48 @@ async def execute_remediation_pipeline(
 
         findings = sca_results["findings"]
         vuln_summary = ", ".join([f["cve"] for f in findings if f.get("cve")])
-        logger.info(f"Vulnerabilities to fix: {vuln_summary}")
+        logger.info("Vulnerabilities to fix: %s", vuln_summary)
 
-        REMEDIATION_STATUS[session_id] = {"status": "remediating", "progress": 50, "message": f"Running Ruflo AI swarm to patch: {vuln_summary}..."}
+        REMEDIATION_STATUS[session_id] = {"status": "remediating", "progress": 50, "message": f"Running the patching agent in the sandbox for: {vuln_summary}..."}
 
-        # Build highly specific instruction for Ruflo multi-agent loops
         instruction = (
             f"Upgrade vulnerable packages in '{manifest_path}' to patch these CVEs: {vuln_summary}. "
             f"Run standard tests to verify that the upgraded dependencies do not break the codebase."
         )
 
-        # Run Ruflo agent to execute self-healing updates
-        code, out, err = await run_ruflo_command(instruction, tmp_dir)
+        code, out, err = await run_agent(instruction, tree)
         if code != 0:
-            logger.error("Ruflo execution failed: %s\nStdout: %s", _r(err), _r(out))
-            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Ruflo AI patching failed: {_r(err)}"}
+            logger.error("Agent execution failed (exit %s): %s\nStdout: %s", code, _r(err), _r(out))
+            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Agent patching failed: {_r(err)[-500:]}"}
             return
 
-        # Check if changes were actually made
-        code, diff_out, _ = await run_git_command(["diff", manifest_path], tmp_dir)
+        # Only the manifest is committed, and only if it is still a regular file.
+        if not _safe_manifest(tree, manifest_path):
+            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0,
+                                              "message": "Manifest was removed or replaced by a link during patching"}
+            return
+        code, diff_out, _ = await run_git_command(
+            [*gd, "diff", "--no-ext-diff", "--no-textconv", "--", manifest_path], ws, plain_env)
         if not diff_out:
-            logger.info("No modifications detected after Ruflo run.")
-            REMEDIATION_STATUS[session_id] = {"status": "completed", "progress": 100, "message": "Ruflo analyzed the repository but no changes were necessary."}
+            logger.info("No modifications detected after agent run.")
+            REMEDIATION_STATUS[session_id] = {"status": "completed", "progress": 100, "message": "The agent analyzed the repository but no changes were necessary."}
             return
 
         REMEDIATION_STATUS[session_id] = {"status": "pushing", "progress": 80, "message": "Patch successful. Pushing changes to GitHub..."}
 
-        # Create new branch
         new_branch = f"meisentis/patch-{uuid.uuid4().hex[:8]}"
-        await run_git_command(["checkout", "-b", new_branch], tmp_dir)
+        ident = ["-c", "user.name=Meisentis Sentinel AI", "-c", "user.email=sentinel@meisentis.com"]
+        for step in (["add", "--", manifest_path],
+                     [*ident, "commit", "--no-verify", "-m",
+                      f"security(patch): resolve vulnerabilities: {vuln_summary}", "--", manifest_path]):
+            code, out, err = await run_git_command([*gd, *step], ws, plain_env)
+            if code != 0:
+                logger.error("git %s failed: %s", step[0], _r(err))
+                REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": "Failed to commit the patch"}
+                return
 
-        # Configure git identity locally inside the temp workspace
-        await run_git_command(["config", "user.name", "Meisentis Sentinel AI"], tmp_dir)
-        await run_git_command(["config", "user.email", "sentinel@meisentis.com"], tmp_dir)
-
-        # Add & commit changes
-        await run_git_command(["add", "."], tmp_dir)
-        await run_git_command(["commit", "-m", f"security(patch): autonomously resolve vulnerabilities: {vuln_summary}"], tmp_dir)
-
-        # Push to remote branch
-        code, out, err = await run_git_command(["push", "origin", new_branch], tmp_dir)
+        code, out, err = await run_git_command(
+            [*gd, "push", "--no-verify", "--", remote, f"HEAD:refs/heads/{new_branch}"], ws, auth_env)
         if code != 0:
             logger.error("Push failed: %s", _r(err))
             REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Failed to push branch to GitHub: {_r(err)}"}
@@ -170,33 +302,25 @@ async def execute_remediation_pipeline(
 
         REMEDIATION_STATUS[session_id] = {"status": "submitting_pr", "progress": 90, "message": "Submitting Pull Request..."}
 
-        # Create Pull Request via GitHub REST API
-        pr_title = f"🛡️ Meisentis Patch: Autonomously resolved security vulnerabilities in {manifest_path}"
+        pr_title = f"🛡️ Meisentis Patch: resolve security vulnerabilities in {manifest_path}"
         pr_body = (
-            f"This is an automated security patch generated by the **Meisentis Sentinel Platform** "
-            f"using the **Ruflo Multi-Agent AI Orchestration** loop.\n\n"
-            f"### 🛡️ Vulnerabilities Resolved:\n"
+            "This is an automated security patch generated by the **Meisentis Sentinel Platform**.\n\n"
+            "### 🛡️ Vulnerabilities addressed:\n"
         )
         for f in findings:
             pr_body += f"- **{f.get('cve', 'Unknown')}** in `{f.get('package', 'package')}`: {f.get('detail', '')}\n"
-        
         pr_body += (
-            f"\n### ⚙️ Automation Details:\n"
-            f"- Upgraded dependencies in `{manifest_path}`.\n"
-            f"- Ruflo executed the verification test suite successfully inside our sandbox container before submission.\n\n"
-            f"*Please review, merge, and keep your software secure!*"
+            f"\n### ⚙️ Automation details:\n"
+            f"- Only `{manifest_path}` was changed.\n"
+            f"- The patch was produced by an AI agent in an isolated sandbox. "
+            f"It has not been verified by a human: please review and run your tests before merging.\n"
         )
 
         headers = {
             "Authorization": f"token {github_token}",
             "Accept": "application/vnd.github.v3+json"
         }
-        payload = {
-            "title": pr_title,
-            "body": pr_body,
-            "head": new_branch,
-            "base": branch
-        }
+        payload = {"title": pr_title, "body": pr_body, "head": new_branch, "base": branch}
 
         async with httpx.AsyncClient() as client:
             pr_resp = await client.post(
@@ -205,20 +329,19 @@ async def execute_remediation_pipeline(
                 headers=headers,
                 timeout=15.0
             )
-            
+
             if pr_resp.status_code == 201:
-                pr_data = pr_resp.json()
-                pr_url = pr_data.get("html_url")
+                pr_url = pr_resp.json().get("html_url")
                 REMEDIATION_STATUS[session_id] = {
                     "status": "completed",
                     "progress": 100,
                     "message": "Success! Pull Request successfully created!",
                     "pr_url": pr_url
                 }
-                logger.info(f"Pull Request created successfully: {pr_url}")
+                logger.info("Pull Request created successfully: %s", pr_url)
             else:
                 err_body = _r(pr_resp.text)
-                logger.error(f"PR creation failed with status {pr_resp.status_code}: {err_body}")
+                logger.error("PR creation failed with status %s: %s", pr_resp.status_code, err_body)
                 REMEDIATION_STATUS[session_id] = {
                     "status": "failed",
                     "progress": 0,
@@ -229,6 +352,4 @@ async def execute_remediation_pipeline(
         logger.error("Remediation pipeline crashed: %s", _r(traceback.format_exc()))
         REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Remediation pipeline error: {_r(e)}"}
     finally:
-        # Securely delete the temporary workspace directory
-        if os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(ws, ignore_errors=True)

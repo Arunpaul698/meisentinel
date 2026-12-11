@@ -245,6 +245,12 @@ class TestRemediationSecretRedaction(unittest.TestCase):
 
     TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
+    def setUp(self):
+        # These tests stop at clone time; don't depend on host namespace support.
+        p = patch.object(remediation.sandbox, "available", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_redact_secrets(self):
         r = remediation.redact_secrets
         self.assertNotIn(self.TOKEN, r(f"https://x-access-token:{self.TOKEN}@github.com/o/r.git"))
