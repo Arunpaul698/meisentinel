@@ -111,7 +111,10 @@ def _dimension(name: str, result: Optional[dict], vt_status: Optional[str] = Non
     if result is None:
         return NOT_APPLICABLE, None, "not run"
     status = _status_of(result)
-    if status in ("error", "unavailable", "timeout", "disabled", "blocked"):
+    if status == "disabled":
+        # Operator turned the provider off: no evidence expected, not a failure.
+        return NOT_APPLICABLE, None, result.get("reason") or "disabled"
+    if status in ("error", "unavailable", "timeout", "blocked"):
         return UNAVAILABLE, None, result.get("reason") or status
     if result.get("applicable") is False or status == "not_applicable":
         return NOT_APPLICABLE, None, "not applicable"

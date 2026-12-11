@@ -127,6 +127,13 @@ class SecretsScanResult(BaseModel):
     score_contribution: int = Field(0, description="0-100 sub-score")
 
 
+class NucleiResult(BaseModel):
+    """nuclei exposure/misconfiguration checks (URL scans, opt-in on the server)."""
+    status: str = Field(..., description="ok | disabled | unavailable | blocked | timeout | error")
+    findings: list[ScanFinding] = Field(default_factory=list)
+    score_contribution: int = Field(0, description="0-100 sub-score")
+
+
 RiskTier = Literal["GREEN", "YELLOW", "RED", "INCONCLUSIVE"]
 Verdict = Literal["LOW", "MEDIUM", "HIGH", "INCONCLUSIVE"]
 
@@ -210,6 +217,7 @@ class UrlScanResponse(AssessmentFields):
     )
     vt_stats: VTStats
     threat_intel: ThreatIntelResult
+    nuclei: Optional[NucleiResult] = None
     summary: str = Field(
         ...,
         description=(
