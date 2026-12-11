@@ -354,7 +354,7 @@ class RagSystem:
             reason = "no query embedding" if not query_vector else "no vector match"
             results = self._keyword_search(query, rows)
             # Never log the query text itself: it may contain sensitive data.
-            logger.info("RAG keyword fallback used (%s): %d candidate chunks, %d hits, tenants=%s",
+            logger.warning("RAG keyword fallback used (%s): %d candidate chunks, %d hits, tenants=%s",
                         reason, len(rows), len(results), ",".join(params))
 
         results.sort(key=lambda x: x["score"], reverse=True)
