@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import AsyncMock, patch
 
 # Isolate the RAG DB and configure auth/CORS BEFORE importing main, since
@@ -26,6 +27,9 @@ import main  # noqa: E402
 import rag  # noqa: E402
 import remediation  # noqa: E402
 import identity  # noqa: E402
+import ratelimit  # noqa: E402
+
+REAL_LLM_SUMMARY = main.llm_summary
 
 APP_DIR = os.path.dirname(os.path.abspath(main.__file__))
 
@@ -340,6 +344,9 @@ def _mock_scan_providers(testcase, vt_stats=None):
         p = patch.object(main, name, val)
         p.start()
         testcase.addCleanup(p.stop)
+    main._limiter.reset()
+    main.VT_BUDGET.reset()
+    main.CLAUDE_BUDGET.reset()
     # _stream_json waits 10 s between keepalives; don't make tests wait.
     import asyncio
     real_sleep = asyncio.sleep
@@ -412,6 +419,102 @@ class TestChunkedUpload(unittest.TestCase):
         body = json.loads([l for l in r.text.splitlines() if l.strip()][-1])
         self.assertEqual(body["sha256"], hashlib.sha256(b"hello world").hexdigest())
         self.assertFalse((main._CHUNK_DIR / sid).exists())
+
+
+
+def _last_json(resp):
+    return json.loads([l for l in resp.text.splitlines() if l.strip()][-1])
+
+
+class TestRateLimitPrimitives(unittest.TestCase):
+    def test_sliding_window(self):
+        t = [0.0]
+        lim = ratelimit.SlidingWindowLimiter(clock=lambda: t[0])
+        self.assertTrue(lim.hit("k", 2, 60)[0])
+        self.assertTrue(lim.hit("k", 2, 60)[0])
+        ok, retry = lim.hit("k", 2, 60)
+        self.assertFalse(ok)
+        self.assertGreater(retry, 0)
+        self.assertTrue(lim.hit("other", 2, 60)[0])
+        t[0] = 61.0
+        self.assertTrue(lim.hit("k", 2, 60)[0])
+        self.assertTrue(lim.hit("k", 0, 60)[0])  # 0 disables
+
+    def test_daily_budget_per_key_global_and_rollover(self):
+        day = ["2026-01-01"]
+        b = ratelimit.DailyBudget("t", day_fn=lambda: day[0])
+        self.assertTrue(b.try_consume("a", 1, 2, 3))
+        self.assertTrue(b.try_consume("a", 1, 2, 3))
+        self.assertFalse(b.try_consume("a", 1, 2, 3))   # per-key cap
+        self.assertTrue(b.try_consume("b", 1, 2, 3))
+        self.assertFalse(b.try_consume("c", 1, 2, 3))   # global cap
+        day[0] = "2026-01-02"
+        self.assertTrue(b.try_consume("a", 1, 2, 3))
+
+
+class TestScanRateLimitsAndSpend(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        self.mocks = _mock_scan_providers(self)
+        identity.configure_api_keys("acme:acme-key-0123456789abcdef")
+        self.addCleanup(identity.configure_api_keys, os.getenv("MEISENTIS_API_KEYS"))
+
+    def _url_scan(self, ip="203.0.113.10", key=None):
+        h = {"X-Forwarded-For": ip}
+        if key:
+            h["X-API-Key"] = key
+        return self.client.post("/scan/url", data={"url": "https://example.com"}, headers=h)
+
+    def test_anonymous_scan_rate_limited_per_ip(self):
+        with patch.dict(main.RATE_LIMITS, {"scan": (2, 100)}):
+            self.assertEqual(self._url_scan().status_code, 200)
+            self.assertEqual(self._url_scan().status_code, 200)
+            r = self._url_scan()
+            self.assertEqual(r.status_code, 429)
+            self.assertIn("retry-after", r.headers)
+            # different IP and a keyed tenant have their own buckets
+            self.assertEqual(self._url_scan(ip="203.0.113.11").status_code, 200)
+            self.assertEqual(self._url_scan(key="acme-key-0123456789abcdef").status_code, 200)
+            self.assertEqual(self._url_scan(key="acme-key-0123456789abcdef").status_code, 200)
+            self.assertEqual(self._url_scan(key="acme-key-0123456789abcdef").status_code, 200)
+
+    def test_mcp_scan_rate_limited(self):
+        with patch.dict(main.RATE_LIMITS, {"scan": (1, 100)}):
+            body = {"sha256": "a" * 64}
+            self.assertEqual(self.client.post("/mcp/scan/hash", json=body).status_code, 200)
+            self.assertEqual(self.client.post("/mcp/scan/hash", json=body).status_code, 429)
+
+    def test_mcp_forwards_identity_headers(self):
+        self.assertIn("x-api-key", main.mcp._forward_headers)
+        self.assertIn("x-forwarded-for", main.mcp._forward_headers)
+
+    def test_vt_daily_cap_blocks_before_provider_call(self):
+        with patch.object(main, "VT_DAILY_CAPS", (1, 100, 1000)):
+            self.assertEqual(self._url_scan().status_code, 200)
+            r = self._url_scan()
+            self.assertEqual(r.status_code, 429)
+        self.assertEqual(self.mocks["vt_scan_url"].await_count, 1)
+
+    def test_vt_global_cap(self):
+        with patch.object(main, "VT_DAILY_CAPS", (100, 100, 2)):
+            self.assertEqual(self._url_scan(ip="203.0.113.20").status_code, 200)
+            self.assertEqual(self._url_scan(ip="203.0.113.21").status_code, 200)
+            self.assertEqual(self._url_scan(ip="203.0.113.22").status_code, 429)
+
+    def test_claude_cap_degrades_summary_without_calling_api(self):
+        import asyncio
+        ident = identity.Identity("anonymous", False, "anon:test")
+        failing_client = unittest.mock.MagicMock(side_effect=AssertionError("Claude must not be called"))
+        with patch.object(main, "ANTHROPIC_API_KEY", "test"), \
+             patch.object(main, "CLAUDE_DAILY_CAPS", (1, 100, 1000)), \
+             patch.object(main.httpx, "AsyncClient", failing_client):
+            self.assertTrue(main.charge_claude(ident))      # uses the 1 allowed call
+            out = asyncio.run(REAL_LLM_SUMMARY("t", {"malicious": 1}, 40, ident=ident))
+        self.assertIn("daily AI usage limit", out)
+        failing_client.assert_not_called()
 
 
 if __name__ == "__main__":

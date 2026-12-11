@@ -27,6 +27,7 @@ from sca import scan_sca
 from remediation import execute_remediation_pipeline, REMEDIATION_STATUS
 from rag import RagSystem
 from identity import Identity, get_identity
+from ratelimit import SlidingWindowLimiter, DailyBudget, env_int
 from mcp_models import (
     VTStats, ScanFinding, CVEFinding,
     StaticAnalysisResult, ThreatIntelResult, CodeSigningResult, SCAResult,
@@ -113,6 +114,64 @@ def _require_admin_token(
             detail="Invalid or missing bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+# ── Rate limits & spend caps ─────────────────────────────────────────────────
+# In-process (see ratelimit.py). Anonymous callers are keyed by hashed client
+# IP, API-key callers by tenant. Every limit can be tuned (or disabled with 0)
+# via env.
+
+_limiter = SlidingWindowLimiter()
+VT_BUDGET = DailyBudget("virustotal")
+CLAUDE_BUDGET = DailyBudget("claude")
+
+# bucket → (anonymous per minute, API-key tenant per minute)
+RATE_LIMITS: dict[str, tuple[int, int]] = {
+    "scan": (env_int("MEISENTIS_ANON_SCANS_PER_MIN", 5),
+             env_int("MEISENTIS_KEY_SCANS_PER_MIN", 30)),
+    "upload_chunk": (env_int("MEISENTIS_ANON_CHUNKS_PER_MIN", 120),
+                     env_int("MEISENTIS_KEY_CHUNKS_PER_MIN", 600)),
+}
+# Daily caps: (anonymous per IP, per API-key tenant, global)
+VT_DAILY_CAPS = (env_int("MEISENTIS_ANON_VT_PER_DAY", 20),
+                 env_int("MEISENTIS_KEY_VT_PER_DAY", 300),
+                 env_int("MEISENTIS_GLOBAL_VT_PER_DAY", 500))
+CLAUDE_DAILY_CAPS = (env_int("MEISENTIS_ANON_CLAUDE_PER_DAY", 30),
+                     env_int("MEISENTIS_KEY_CLAUDE_PER_DAY", 500),
+                     env_int("MEISENTIS_GLOBAL_CLAUDE_PER_DAY", 2000))
+
+
+def rate_limit(bucket: str):
+    """Dependency factory: throttle per identity, return the Identity."""
+    def _dep(ident: Annotated[Identity, Depends(get_identity)]) -> Identity:
+        anon, keyed = RATE_LIMITS[bucket]
+        ok, retry = _limiter.hit(f"{bucket}:{ident.rate_key}",
+                                 keyed if ident.authenticated else anon, 60.0)
+        if not ok:
+            raise HTTPException(429, "Rate limit exceeded — slow down and retry",
+                                headers={"Retry-After": str(retry)})
+        return ident
+    return _dep
+
+
+def _caps_for(ident: Identity, caps: tuple[int, int, int]) -> tuple[int, int]:
+    anon, keyed, glob = caps
+    return (keyed if ident.authenticated else anon), glob
+
+
+def charge_vt(ident: Identity, units: int = 1) -> None:
+    """Consume VirusTotal budget before a VT call; 429 when exhausted."""
+    per_key, glob = _caps_for(ident, VT_DAILY_CAPS)
+    if not VT_BUDGET.try_consume(ident.rate_key, units, per_key, glob):
+        raise HTTPException(429, "Daily VirusTotal scan quota reached — try again tomorrow")
+
+
+def charge_claude(ident: Optional[Identity]) -> bool:
+    """Consume one Claude call of budget. False → caller must skip the call."""
+    if ident is None:
+        return True
+    per_key, glob = _caps_for(ident, CLAUDE_DAILY_CAPS)
+    return CLAUDE_BUDGET.try_consume(ident.rate_key, 1, per_key, glob)
 
 
 # ── VirusTotal ────────────────────────────────────────────────────────────────
@@ -229,9 +288,17 @@ async def llm_summary(
     threat: dict | None = None,
     signing: dict | None = None,
     sca: dict | None = None,
+    ident: Optional[Identity] = None,
 ) -> str:
     if not ANTHROPIC_API_KEY:
         return "AI summary unavailable — ANTHROPIC_API_KEY not configured on the server."
+    if not charge_claude(ident):
+        return (
+            f"AI summary skipped — daily AI usage limit reached. "
+            f"Risk score: {score}/100. "
+            f"VirusTotal: {vt_stats.get('malicious', 0)} malicious, "
+            f"{vt_stats.get('suspicious', 0)} suspicious."
+        )
 
     extra = ""
     if static and static.get("findings"):
@@ -509,7 +576,7 @@ def _check_chunk_owner(session_dir: Path, ident: Identity, create: bool) -> None
 
 @app.post("/upload/chunk")
 async def upload_chunk(
-    ident: Annotated[Identity, Depends(get_identity)],
+    ident: Annotated[Identity, Depends(rate_limit("upload_chunk"))],
     session_id: str = Form(...),
     chunk_index: int = Form(...),
     total_chunks: int = Form(...),
@@ -531,7 +598,7 @@ async def upload_chunk(
 
 @app.post("/upload/finalize")
 async def upload_finalize(
-    ident: Annotated[Identity, Depends(get_identity)],
+    ident: Annotated[Identity, Depends(rate_limit("scan"))],
     session_id: str = Form(...),
     filename: str = Form(...),
     total_chunks: int = Form(...),
@@ -558,6 +625,7 @@ async def upload_finalize(
         raise HTTPException(413, "File too large")
 
     sha256 = hashlib.sha256(file_bytes).hexdigest()
+    charge_vt(ident)
 
     # Files > 32 MB: hash-only VT lookup; smaller files upload to VT
     if len(file_bytes) > _VT_DIRECT_LIMIT:
@@ -576,7 +644,7 @@ async def upload_finalize(
     async def _finalize_scan():
         score        = compute_risk_score(vt_stats, static, threat, signing, sca)
         label, color = risk_label(score)
-        summary      = await llm_summary(filename, vt_stats, score, static, threat, signing, sca)
+        summary      = await llm_summary(filename, vt_stats, score, static, threat, signing, sca, ident=ident)
         return {
             "target":          filename,
             "type":            "file",
@@ -596,9 +664,13 @@ async def upload_finalize(
 
 
 @app.post("/scan/file")
-async def scan_file(file: UploadFile = File(...)):
+async def scan_file(
+    ident: Annotated[Identity, Depends(rate_limit("scan"))],
+    file: UploadFile = File(...),
+):
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not set on server")
+    charge_vt(ident)
     file_bytes = await file.read()
     sha256     = hashlib.sha256(file_bytes).hexdigest()
     filename   = file.filename
@@ -613,7 +685,7 @@ async def scan_file(file: UploadFile = File(...)):
         )
         score        = compute_risk_score(vt_stats, static, threat, signing, sca)
         label, color = risk_label(score)
-        summary      = await llm_summary(filename, vt_stats, score, static, threat, signing, sca)
+        summary      = await llm_summary(filename, vt_stats, score, static, threat, signing, sca, ident=ident)
         return {
             "target":          filename,
             "type":            "file",
@@ -632,15 +704,19 @@ async def scan_file(file: UploadFile = File(...)):
 
 
 @app.post("/scan/url")
-async def scan_url(url: str = Form(...)):
+async def scan_url(
+    ident: Annotated[Identity, Depends(rate_limit("scan"))],
+    url: str = Form(...),
+):
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not set on server")
+    charge_vt(ident)
 
     async def _do():
         vt_stats, threat = await asyncio.gather(vt_scan_url(url), lookup_url(url))
         score        = compute_risk_score(vt_stats, threat=threat)
         label, color = risk_label(score)
-        summary      = await llm_summary(url, vt_stats, score, threat=threat)
+        summary      = await llm_summary(url, vt_stats, score, threat=threat, ident=ident)
         return {
             "target":       url,
             "type":         "url",
@@ -931,9 +1007,11 @@ async def workspace_apps(session: str):
 async def scan_url_mcp(
     req: ScanUrlRequest,
     _: Annotated[None, Depends(_require_mcp_token)],
+    ident: Annotated[Identity, Depends(rate_limit("scan"))],
 ) -> UrlScanResponse:
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not configured on server")
+    charge_vt(ident)
 
     vt_stats_raw, threat_raw = await asyncio.gather(
         vt_scan_url(req.url),
@@ -941,7 +1019,7 @@ async def scan_url_mcp(
     )
 
     score   = compute_risk_score(vt_stats_raw, threat=threat_raw)
-    summary = await llm_summary(req.url, vt_stats_raw, score, threat=threat_raw)
+    summary = await llm_summary(req.url, vt_stats_raw, score, threat=threat_raw, ident=ident)
 
     return UrlScanResponse(
         target=req.url,
@@ -971,9 +1049,11 @@ async def scan_url_mcp(
 async def scan_hash_mcp(
     req: ScanHashRequest,
     _: Annotated[None, Depends(_require_mcp_token)],
+    ident: Annotated[Identity, Depends(rate_limit("scan"))],
 ) -> HashScanResponse:
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not configured on server")
+    charge_vt(ident)
 
     vt_stats_raw, threat_raw = await asyncio.gather(
         vt_lookup_hash(req.sha256),
@@ -1022,9 +1102,11 @@ async def scan_hash_mcp(
 async def scan_file_base64_mcp(
     req: ScanFileBase64Request,
     _: Annotated[None, Depends(_require_mcp_token)],
+    ident: Annotated[Identity, Depends(rate_limit("scan"))],
 ) -> FileScanResponse:
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not configured on server")
+    charge_vt(ident)
 
     try:
         file_bytes = base64.b64decode(req.content_base64)
@@ -1048,7 +1130,8 @@ async def scan_file_base64_mcp(
     )
 
     score   = compute_risk_score(vt_stats_raw, static_raw, threat_raw, signing_raw, sca_raw)
-    summary = await llm_summary(req.filename, vt_stats_raw, score, static_raw, threat_raw, signing_raw, sca_raw)
+    summary = await llm_summary(req.filename, vt_stats_raw, score, static_raw, threat_raw, signing_raw, sca_raw,
+                                ident=ident)
 
     return FileScanResponse(
         target=req.filename,
@@ -1105,6 +1188,9 @@ mcp = FastApiMCP(
         "scan_hash_mcp for quick hash lookups, and health_mcp to verify readiness."
     ),
     include_operations=["scan_url_mcp", "scan_hash_mcp", "scan_file_base64_mcp", "health_mcp"],
+    # Forward tenant key + client IP so MCP calls get per-caller rate limits
+    # and spend caps instead of sharing one internal-transport identity.
+    headers=["authorization", "x-api-key", "x-forwarded-for"],
 )
 mcp.mount()
 
