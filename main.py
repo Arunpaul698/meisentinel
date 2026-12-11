@@ -999,7 +999,35 @@ mcp.mount()
 
 
 # ── Mount Static Frontend ─────────────────────────────────────────────────────
+# The app root also holds source code, .git, the RAG DB, etc., so only an
+# explicit allowlist of public frontend files is served. Anything else → 404.
 from fastapi.staticfiles import StaticFiles  # noqa: E402
+from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
 
-app.mount("/", StaticFiles(directory=os.path.dirname(__file__), html=True), name="static")
+PUBLIC_FRONTEND_FILES = frozenset({
+    "index.html",
+    "landing.html",
+    "portal.html",
+    "oauth.html",
+    "dashboard.html",
+    "rag.html",
+    "shared.js",
+})
+
+
+class PublicStaticFiles(StaticFiles):
+    """StaticFiles restricted to PUBLIC_FRONTEND_FILES (plus "/" → index.html)."""
+
+    async def get_response(self, path: str, scope):
+        norm = path.replace("\\", "/").strip("/")
+        if norm in ("", ".") or norm in PUBLIC_FRONTEND_FILES:
+            return await super().get_response(path, scope)
+        raise StarletteHTTPException(status_code=404)
+
+
+app.mount(
+    "/",
+    PublicStaticFiles(directory=os.path.dirname(os.path.abspath(__file__)), html=True),
+    name="static",
+)
 
