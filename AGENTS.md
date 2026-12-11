@@ -131,6 +131,9 @@ meisentinel/                              ← this repo (backend + frontend, one
 ├── scoring.py             ← risk score, floors, verdicts (pure)
 ├── secrets_scan.py        ← gitleaks secret detection (files)
 ├── nuclei_scan.py         ← nuclei exposure checks (URLs, opt-in)
+├── remediation.py         ← /scan/remediate pipeline (host-side git)
+├── sandbox.py             ← agent sandbox runner + egress allowlist proxy
+├── sandbox_init.py        ← in-namespace launcher (pivot_root, caps drop)
 ├── google_workspace.py    ← Workspace OAuth audit pipeline
 ├── static_analysis.py     ← YARA + pefile (Dim 3)
 ├── threat_intel.py        ← abuse.ch lookups (Dim 6)
@@ -238,7 +241,7 @@ uvicorn main:app --reload --port 8000
 Tests:
 ```bash
 python test_tier_a.py
-python -m unittest test_scoring test_security test_providers test_rag
+python -m unittest test_scoring test_security test_providers test_rag test_sandbox
 python -m unittest test_frontend   # needs Playwright + Chromium (dev only)
 ```
 
@@ -272,6 +275,9 @@ there.
 These deserve a slow re-read before any change:
 
 - **`scoring.assess_risk`** — formula, hard floors, weights, INCONCLUSIVE.
+- **`sandbox.py` / `sandbox_init.py` / `remediation.py`** — agent isolation
+  (namespaces, pivot_root, dropped capabilities, egress allowlist proxy) and
+  the token-handling git pipeline. Re-run `python -m unittest test_sandbox`.
 - **`nuclei_scan.py`** — sends real traffic to third-party hosts. Keep the
   public-address pre-check, `-lna`, the excluded tags and the off-by-default
   / API-key-only gates.
@@ -309,6 +315,12 @@ These deserve a slow re-read before any change:
   are rejected by `parse_cors_origins`. Adding origins is a config change.
 - Remove `_require_admin_token` from the `/scan/remediate*` endpoints, or
   make it fail open when `MEISENTIS_ADMIN_TOKEN` is unset.
+- Run the remediation agent (or any untrusted tool) outside
+  `sandbox.run_sandboxed`, pass it `os.environ` or the GitHub token, mount
+  extra host paths into it, add hosts to its egress allowlist by code, or
+  make remediation fall back to running unsandboxed when namespaces are
+  unavailable. Host-side git must keep `--git-dir`/`--work-tree`
+  separation, `_git_hardening()` and manifest-only commits.
 - Widen `PUBLIC_FRONTEND_FILES` (static mount allowlist) to anything that
   isn't a public frontend asset. The app root contains source and `.git`.
 - Upload files to VirusTotal by default. Hash-only is the default;
