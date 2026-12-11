@@ -4,6 +4,8 @@ Security regression tests (Phase 0).
 Run:  python -m unittest test_security
 Does not call any external API.
 """
+import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -319,6 +321,97 @@ class TestIdentity(unittest.TestCase):
         a = identity.get_identity(self._req({"X-Forwarded-For": "1.1.1.1, 203.0.113.9"}))
         b = identity.get_identity(self._req({"X-Forwarded-For": "8.8.8.8, 203.0.113.9"}))
         self.assertEqual(a.rate_key, b.rate_key)
+
+
+
+def _mock_scan_providers(testcase, vt_stats=None):
+    """Patch every external provider used by the scan endpoints."""
+    stats = vt_stats if vt_stats is not None else {"malicious": 0, "suspicious": 0, "harmless": 60, "undetected": 10}
+    mocks = {
+        "VIRUSTOTAL_API_KEY": "vt-test-key",
+        "vt_scan_file": AsyncMock(return_value=stats),
+        "vt_lookup_hash": AsyncMock(return_value=stats),
+        "vt_scan_url": AsyncMock(return_value=stats),
+        "lookup_hash": AsyncMock(return_value={"findings": [], "score_contribution": 0}),
+        "lookup_url": AsyncMock(return_value={"findings": [], "score_contribution": 0}),
+        "llm_summary": AsyncMock(return_value="summary"),
+    }
+    for name, val in mocks.items():
+        p = patch.object(main, name, val)
+        p.start()
+        testcase.addCleanup(p.stop)
+    # _stream_json waits 10 s between keepalives; don't make tests wait.
+    import asyncio
+    real_sleep = asyncio.sleep
+    p = patch("asyncio.sleep", new=lambda *_a, **_k: real_sleep(0))
+    p.start()
+    testcase.addCleanup(p.stop)
+    return mocks
+
+
+class TestChunkedUpload(unittest.TestCase):
+    """/upload/chunk + /upload/finalize must stay inside _CHUNK_DIR and per-uploader."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        self.mocks = _mock_scan_providers(self)
+        self.outside = tempfile.mkdtemp(prefix="meisentis_outside_")
+        self.addCleanup(shutil.rmtree, self.outside, True)
+
+    def _chunk(self, sid, idx=0, total=1, data=b"hello", headers=None):
+        return self.client.post("/upload/chunk", headers=headers or {},
+                                data={"session_id": sid, "chunk_index": idx, "total_chunks": total},
+                                files={"chunk": ("f.bin", data)})
+
+    def test_traversal_session_id_rejected_on_chunk(self):
+        rel = os.path.relpath(self.outside, main._CHUNK_DIR)
+        for sid in [rel, "../x", "..", "a/b", "/tmp/abs", "", "short"]:
+            with self.subTest(sid=sid):
+                self.assertIn(self._chunk(sid).status_code, (400, 422))
+        self.assertEqual(os.listdir(self.outside), [])
+
+    def test_traversal_session_id_rejected_on_finalize(self):
+        rel = os.path.relpath(self.outside, main._CHUNK_DIR)
+        with open(os.path.join(self.outside, "keep"), "w") as f:
+            f.write("x")
+        r = self.client.post("/upload/finalize",
+                             data={"session_id": rel, "filename": "a", "total_chunks": 1})
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(os.path.exists(os.path.join(self.outside, "keep")))
+
+    def test_chunk_bounds(self):
+        sid = "bounds-0001"
+        self.addCleanup(shutil.rmtree, main._CHUNK_DIR / sid, True)
+        self.assertEqual(self._chunk(sid, idx=5, total=2).status_code, 400)
+        self.assertEqual(self._chunk(sid, idx=-1, total=2).status_code, 400)
+        self.assertEqual(self._chunk(sid, total=main._UPLOAD_MAX_CHUNKS + 1).status_code, 413)
+        self.assertEqual(self._chunk(sid, data=b"x" * (main._CHUNK_MAX_BYTES + 1)).status_code, 413)
+
+    def test_other_uploader_cannot_touch_session(self):
+        sid = "owner-test-0001"
+        self.addCleanup(shutil.rmtree, main._CHUNK_DIR / sid, True)
+        mine = {"X-Forwarded-For": "203.0.113.1"}
+        theirs = {"X-Forwarded-For": "203.0.113.2"}
+        self.assertEqual(self._chunk(sid, 0, 2, headers=mine).status_code, 200)
+        self.assertEqual(self._chunk(sid, 1, 2, headers=theirs).status_code, 404)
+        r = self.client.post("/upload/finalize", headers=theirs,
+                             data={"session_id": sid, "filename": "a", "total_chunks": 2})
+        self.assertEqual(r.status_code, 404)
+
+    def test_happy_path_still_works(self):
+        sid = "happy-path-0001"
+        self.addCleanup(shutil.rmtree, main._CHUNK_DIR / sid, True)
+        self.assertEqual(self._chunk(sid, 0, 2, data=b"hello ").status_code, 200)
+        self.assertEqual(self._chunk(sid, 1, 2, data=b"world").status_code, 200)
+        r = self.client.post("/upload/finalize",
+                             data={"session_id": sid, "filename": "hw.txt", "total_chunks": 2})
+        self.assertEqual(r.status_code, 200)
+        body = json.loads([l for l in r.text.splitlines() if l.strip()][-1])
+        self.assertEqual(body["sha256"], hashlib.sha256(b"hello world").hexdigest())
+        self.assertFalse((main._CHUNK_DIR / sid).exists())
 
 
 if __name__ == "__main__":

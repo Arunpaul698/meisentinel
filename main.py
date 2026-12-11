@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Optional
+import re
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Security, BackgroundTasks
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +26,7 @@ from code_signing import check_signing
 from sca import scan_sca
 from remediation import execute_remediation_pipeline, REMEDIATION_STATUS
 from rag import RagSystem
+from identity import Identity, get_identity
 from mcp_models import (
     VTStats, ScanFinding, CVEFinding,
     StaticAnalysisResult, ThreatIntelResult, CodeSigningResult, SCAResult,
@@ -470,22 +472,66 @@ _CHUNK_DIR.mkdir(exist_ok=True)
 _VT_DIRECT_LIMIT = 32 * 1024 * 1024  # 32 MB — VT free API limit
 
 
+_CHUNK_MAX_BYTES  = 10 * 1024 * 1024   # portal.html CHUNK_SIZE
+_UPLOAD_MAX_BYTES = 500 * 1024 * 1024  # documented max file size
+_UPLOAD_MAX_CHUNKS = _UPLOAD_MAX_BYTES // _CHUNK_MAX_BYTES
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+_OWNER_FILE = ".owner"
+
+
+def _chunk_session_dir(session_id: str) -> Path:
+    """Resolve an upload session dir, refusing anything but a plain id.
+
+    session_id is client-supplied: without this check "../../x" escapes
+    _CHUNK_DIR (arbitrary write in /upload/chunk, arbitrary rmtree in
+    /upload/finalize).
+    """
+    if not _SESSION_ID_RE.match(session_id or ""):
+        raise HTTPException(400, "Invalid session_id")
+    d = (_CHUNK_DIR / session_id).resolve()
+    if d.parent != _CHUNK_DIR.resolve():
+        raise HTTPException(400, "Invalid session_id")
+    return d
+
+
+def _check_chunk_owner(session_dir: Path, ident: Identity, create: bool) -> None:
+    """Bind an upload session to the identity that started it."""
+    owner_file = session_dir / _OWNER_FILE
+    if owner_file.exists():
+        if owner_file.read_text() != ident.rate_key:
+            # Same response as a missing session: don't reveal it exists.
+            raise HTTPException(404, "Upload session not found")
+    elif create:
+        owner_file.write_text(ident.rate_key)
+    else:
+        raise HTTPException(404, "Upload session not found")
+
+
 @app.post("/upload/chunk")
 async def upload_chunk(
+    ident: Annotated[Identity, Depends(get_identity)],
     session_id: str = Form(...),
     chunk_index: int = Form(...),
     total_chunks: int = Form(...),
     chunk: UploadFile = File(...),
 ):
-    session_dir = _CHUNK_DIR / session_id
+    if not (1 <= total_chunks <= _UPLOAD_MAX_CHUNKS):
+        raise HTTPException(413, f"File too large (max {_UPLOAD_MAX_BYTES // (1024 * 1024)} MB)")
+    if not (0 <= chunk_index < total_chunks):
+        raise HTTPException(400, "chunk_index out of range")
+    data = await chunk.read(_CHUNK_MAX_BYTES + 1)
+    if len(data) > _CHUNK_MAX_BYTES:
+        raise HTTPException(413, "Chunk too large")
+    session_dir = _chunk_session_dir(session_id)
     session_dir.mkdir(exist_ok=True)
-    chunk_path = session_dir / f"{chunk_index:05d}"
-    chunk_path.write_bytes(await chunk.read())
+    _check_chunk_owner(session_dir, ident, create=True)
+    (session_dir / f"{chunk_index:05d}").write_bytes(data)
     return {"received": chunk_index, "total": total_chunks}
 
 
 @app.post("/upload/finalize")
 async def upload_finalize(
+    ident: Annotated[Identity, Depends(get_identity)],
     session_id: str = Form(...),
     filename: str = Form(...),
     total_chunks: int = Form(...),
@@ -493,17 +539,23 @@ async def upload_finalize(
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not set on server")
 
-    session_dir = _CHUNK_DIR / session_id
+    session_dir = _chunk_session_dir(session_id)
     if not session_dir.exists():
         raise HTTPException(404, "Upload session not found")
+    _check_chunk_owner(session_dir, ident, create=False)
 
-    # Reassemble chunks
-    chunks = sorted(session_dir.iterdir(), key=lambda p: p.name)
-    if len(chunks) != total_chunks:
-        raise HTTPException(400, f"Expected {total_chunks} chunks, got {len(chunks)}")
+    # Reassemble chunks — exactly 00000..N-1, nothing else
+    if not (1 <= total_chunks <= _UPLOAD_MAX_CHUNKS):
+        raise HTTPException(400, "Invalid total_chunks")
+    expected = [f"{i:05d}" for i in range(total_chunks)]
+    present = sorted(p.name for p in session_dir.iterdir() if p.name != _OWNER_FILE)
+    if present != expected:
+        raise HTTPException(400, f"Expected {total_chunks} chunks, got {len(present)}")
 
-    file_bytes = b"".join(p.read_bytes() for p in chunks)
+    file_bytes = b"".join((session_dir / name).read_bytes() for name in expected)
     shutil.rmtree(session_dir, ignore_errors=True)
+    if len(file_bytes) > _UPLOAD_MAX_BYTES:
+        raise HTTPException(413, "File too large")
 
     sha256 = hashlib.sha256(file_bytes).hexdigest()
 
