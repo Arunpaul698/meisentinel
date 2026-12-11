@@ -25,6 +25,19 @@ XSS_TARGET = '<img src=x onerror="window.__pwned=1">evil.exe'
 XSS_LABEL = '<img src=y onerror="window.__pwned=2">'
 
 
+class TestSiteCopy(unittest.TestCase):
+    """Claims the service cannot back up must not appear in public pages."""
+    PAGES = ("index.html", "landing.html", "portal.html", "dashboard.html", "oauth.html", "rag.html")
+
+    def test_no_zero_data_retention_claim(self):
+        import re
+        pat = re.compile(r"data\s+retained|zero\s+data\s+retention|0\s+data\s+retained|no\s+data\s+(is\s+)?retained", re.I)
+        for page in self.PAGES:
+            with self.subTest(page):
+                text = re.sub(r"<[^>]+>", " ", open(os.path.join(ROOT, page), encoding="utf-8").read())
+                self.assertIsNone(pat.search(text))
+
+
 @unittest.skipIf(sync_playwright is None, "playwright not installed")
 class TestFrontendRendering(unittest.TestCase):
     @classmethod
