@@ -181,6 +181,7 @@ async def scan_sca(file_bytes: bytes, filename: str) -> dict:
             "packages_scanned": 0,
             "findings": [],
             "score_contribution": 0,
+            "status": "not_applicable",
         }
 
     packages = packages[:_MAX_PACKAGES]
@@ -190,6 +191,7 @@ async def scan_sca(file_bytes: bytes, filename: str) -> dict:
     ]
 
     findings = []
+    status = "ok"
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(_OSV_BATCH, json={"queries": queries})
@@ -211,6 +213,8 @@ async def scan_sca(file_bytes: bytes, filename: str) -> dict:
                     "severity":  sev,
                 })
     except Exception as exc:
+        # OSV unreachable: no usable evidence (not "no CVEs")
+        status = "error"
         findings.append({
             "signal":   "sca_error",
             "detail":   f"OSV query failed: {exc}",
@@ -233,4 +237,5 @@ async def scan_sca(file_bytes: bytes, filename: str) -> dict:
         "packages_scanned": len(packages),
         "findings":         deduped,
         "score_contribution": score,
+        "status":           status,
     }

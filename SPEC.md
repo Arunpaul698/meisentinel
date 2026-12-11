@@ -2,7 +2,7 @@
 
 ## What We're Building
 
-Meisentis is a security assessment platform for IT and security teams. It has two core products. The first is a **file and URL scanner**: users upload a file (up to 500 MB) or paste a URL, and the system runs it through five analysis dimensions — VirusTotal multi-engine AV (Dim 1), static binary analysis using YARA rules and pefile (Dim 3), Authenticode code-signing validation via osslsigncode (Dim 4), software composition analysis against the OSV CVE database (Dim 5), and abuse.ch threat intelligence from MalwareBazaar, ThreatFox, and URLhaus (Dim 6). Results are blended into a single 0–100 risk score, bucketed into GREEN (safe), YELLOW (review), or RED (block), summarised by Claude AI in plain English, and exportable as a PDF report. The second product is a **Google Workspace OAuth App Risk Audit**: a Workspace super-admin connects their tenant via OAuth, and the system inventories every third-party app that has been granted OAuth access, scores each one for risk, flags AI-related tools, and surfaces Claude-generated removal recommendations per app.
+Meisentis is a security assessment platform for IT and security teams. It has two core products. The first is a **file and URL scanner**: users upload a file (up to 500 MB) or paste a URL, and the system runs it through five analysis dimensions — VirusTotal multi-engine AV (Dim 1), static binary analysis using YARA rules and pefile (Dim 3), Authenticode code-signing validation via osslsigncode (Dim 4), software composition analysis against the OSV CVE database (Dim 5), and abuse.ch threat intelligence from MalwareBazaar, ThreatFox, and URLhaus (Dim 6). Results are blended into a single 0–100 risk score, bucketed into GREEN (safe), YELLOW (review), or RED (block) — or INCONCLUSIVE when providers fail or return no usable evidence — summarised by Claude AI in plain English, and exportable as a PDF report. The second product is a **Google Workspace OAuth App Risk Audit**: a Workspace super-admin connects their tenant via OAuth, and the system inventories every third-party app that has been granted OAuth access, scores each one for risk, flags AI-related tools, and surfaces Claude-generated removal recommendations per app.
 
 ## Architecture
 
@@ -12,23 +12,35 @@ The backend is a FastAPI service deployed on Render (`https://meisentinel.onrend
 
 ## File / URL Risk Score Formula
 
+Safety-first scoring ("Option B"), implemented in `scoring.py` (pure, unit-tested in `test_scoring.py`).
+
+**Base weights** (VT 0.50 · static 0.18 · threat 0.14 · signing 0.08 · SCA 0.10 · secrets 0.10 · nuclei 0.15).
+Only dimensions that produced **usable evidence** take part; the blend is renormalised over their weights:
+
 ```
-risk_score = min(100,
-    vt_score       × 0.50
-  + static_score   × 0.18
-  + threat_score   × 0.14
-  + signing_score  × 0.08
-  + sca_score      × 0.10
-)
+risk_score = round( Σ weight_d × subscore_d  /  Σ weight_d )   over dimensions with usable evidence
 ```
 
-**Hard floors** — any of these forces `risk_score ≥ 35` (YELLOW) regardless of the weighted sum:
-- Threat-intel hit (MalwareBazaar / ThreatFox match)
-- Any HIGH-severity static finding
-- PE file with a signature present but `verified = False`
-- Any HIGH-severity CVE (CVSS ≥ 7.0) from SCA
+A dimension is *unavailable* when its provider failed, timed out, was blocked, or returned nothing usable
+(e.g. VT has never seen the hash, no YARA/pefile engine loaded). It is *not applicable* when it does not apply
+(e.g. SCA on a non-manifest file, a provider the operator disabled). Neither counts as a clean result.
 
-**Risk tiers:** 0–34 = GREEN · 35–69 = YELLOW · 70–100 = RED
+**VirusTotal sub-score** is logarithmic and saturates at 20 detections:
+`min(100, round(100 × ln(1 + malicious + 0.5 × suspicious) / ln(21)))` — 1/70 ≈ 23, 5/70 ≈ 59, ≥ 20 = 100.
+
+**Hard floors** — applied after the blend:
+- ≥ 35 (MEDIUM): threat-intel hit; any HIGH-severity static finding; PE signature present but `verified = False`;
+  any HIGH-severity CVE (CVSS ≥ 7.0) from SCA; any HIGH-severity nuclei finding; **any VT malicious detection**.
+- ≥ 70 (HIGH): **majority-vendor consensus** — more than half of the VT engines that returned a verdict say malicious.
+
+**Verdicts:** score ≥ 70 = HIGH (RED) · ≥ 35 = MEDIUM (YELLOW) · otherwise LOW (GREEN) **only if VirusTotal
+produced usable evidence**; if VT is unavailable or no dimension had usable evidence the verdict is
+**INCONCLUSIVE** (grey, "manual review") — never presented as safe. URL and hash scans use the same rules and
+can reach HIGH. Responses carry `verdict`, `dimensions_used`, `dimensions_unavailable` and `floors_applied`.
+
+**Optional providers:** gitleaks secret detection on uploaded files (runs when the binary is installed; secret
+values are never returned) and nuclei exposure checks on URL scans (off by default, API-key callers only,
+private/loopback targets refused).
 
 ---
 

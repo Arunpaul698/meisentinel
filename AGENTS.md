@@ -44,16 +44,22 @@ Render free tier cold-start is slow and every dep adds install time.
    required env var.
 
 3. **Risk-score weights and tier thresholds are product decisions.** The
-   formula (VT 0.50 + static 0.18 + threat 0.14 + signing 0.08 + SCA 0.10),
-   tier cutoffs (35 / 70), and the four hard floors all live in
-   `compute_risk_score` in `main.py`. Don't tune any of them without
-   explicit instruction.
+   formula (VT 0.50 + static 0.18 + threat 0.14 + signing 0.08 + SCA 0.10
+   + secrets 0.10 + nuclei 0.15, renormalised over dimensions with usable
+   evidence; logarithmic VT sub-score), tier cutoffs (35 / 70), the hard
+   floors and the INCONCLUSIVE rule all live in `scoring.py`
+   (`assess_risk`); `compute_risk_score` in `main.py` is a thin wrapper.
+   Don't tune any of them without explicit instruction.
 
 4. **Hard floors are non-negotiable.** Four conditions force `risk_score ≥
    35` regardless of weighted sum: (a) any abuse.ch threat-intel hit, (b)
    any HIGH-severity static finding, (c) PE file with `signed=True` but
-   `verified=False`, (d) any HIGH-severity CVE from SCA. Removing or
-   weakening these silently is a real security regression.
+   `verified=False`, (d) any HIGH-severity CVE from SCA. Phase 2 added:
+   any VT malicious detection ≥ 35, a HIGH nuclei finding ≥ 35, and
+   majority-vendor VT consensus ≥ 70. A provider failure must surface as
+   *unavailable* (and, without usable VT evidence, an INCONCLUSIVE
+   verdict) — never as a clean 0. Removing or weakening any of this
+   silently is a real security regression.
 
 5. **Prompt-injection mitigation lives on the OUTPUT side. Preserve it.**
    The pattern: untrusted strings from scanned content (filenames, URLs,
@@ -121,7 +127,10 @@ list — easy to forget the second step.
 
 ```
 meisentinel/                              ← this repo (backend + frontend, one repo)
-├── main.py                ← FastAPI app, all endpoints, risk scoring, Claude call
+├── main.py                ← FastAPI app, all endpoints, Claude call
+├── scoring.py             ← risk score, floors, verdicts (pure)
+├── secrets_scan.py        ← gitleaks secret detection (files)
+├── nuclei_scan.py         ← nuclei exposure checks (URLs, opt-in)
 ├── google_workspace.py    ← Workspace OAuth audit pipeline
 ├── static_analysis.py     ← YARA + pefile (Dim 3)
 ├── threat_intel.py        ← abuse.ch lookups (Dim 6)
@@ -226,9 +235,11 @@ uvicorn main:app --reload --port 8000
 # against http://localhost:8000.
 ```
 
-Tier-A tests (the only test suite right now):
+Tests:
 ```bash
 python test_tier_a.py
+python -m unittest test_scoring test_security test_providers test_rag
+python -m unittest test_frontend   # needs Playwright + Chromium (dev only)
 ```
 
 More tests welcome, especially for per-dimension scoring. Don't gut what's
@@ -260,7 +271,10 @@ there.
 
 These deserve a slow re-read before any change:
 
-- **`compute_risk_score`** — formula, hard floors, weights.
+- **`scoring.assess_risk`** — formula, hard floors, weights, INCONCLUSIVE.
+- **`nuclei_scan.py`** — sends real traffic to third-party hosts. Keep the
+  public-address pre-check, `-lna`, the excluded tags and the off-by-default
+  / API-key-only gates.
 - **`_require_mcp_token`** — bearer auth on MCP endpoints.
 - **`/workspace/callback` state validation** — `_WS_SESSIONS[state]` check
   is CSRF protection. Don't simplify it away.
