@@ -318,6 +318,8 @@ These deserve a slow re-read before any change:
 - Call `rag_system.retrieve()` / `get_stats()` without an explicit tenant
   list, or return/prompt with quarantined (`trusted=0`) RAG chunks. RAG
   text in prompts must stay inside `<rag_document>` with the guard line.
+  This applies to the keyword-search fallback in `retrieve()` as well
+  (used when vector search returns nothing; logged at WARNING).
 - Call VirusTotal or Claude from a new code path without `charge_vt` /
   `charge_claude`.
 

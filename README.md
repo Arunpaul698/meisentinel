@@ -5,7 +5,6 @@
 ![Security](https://img.shields.io/badge/Security-Assessment-00d4ff)
 ![Python](https://img.shields.io/badge/Python-3.11-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green)
-![License](https://img.shields.io/badge/License-MIT-yellow)
 
 ---
 
@@ -159,12 +158,6 @@ API docs at: `http://localhost:8000/docs`
 - **Sentinelle** — Sentinel / guardian in French
 
 Together: **The Truth Sentinel**
-
----
-
-## License
-
-MIT License — free to use, modify and distribute.
 
 ---
 
