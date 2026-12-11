@@ -26,7 +26,7 @@ from code_signing import check_signing
 from sca import scan_sca
 from secrets_scan import scan_secrets
 from nuclei_scan import scan_nuclei
-from remediation import execute_remediation_pipeline, REMEDIATION_STATUS
+from remediation import execute_remediation_pipeline, REMEDIATION_STATUS, validate_inputs, RemediationInputError
 from rag import (RagSystem, RagValidationError, wrap_rag_context, RAG_PROMPT_GUARD,
                  MAX_TITLE_CHARS, MAX_CONTENT_CHARS, MAX_SOURCE_CHARS, MAX_QUERY_CHARS)
 from identity import Identity, get_identity, GLOBAL_TENANT, TENANT_ID_RE
@@ -861,6 +861,10 @@ async def trigger_remediation(
 ):
     if not payload.repo_url or not payload.manifest_path or not payload.github_token:
         raise HTTPException(400, "Missing required parameters")
+    try:
+        validate_inputs(payload.repo_url, payload.manifest_path, payload.branch)
+    except RemediationInputError as e:
+        raise HTTPException(400, str(e))
     
     session_id = uuid.uuid4().hex
     REMEDIATION_STATUS[session_id] = {
