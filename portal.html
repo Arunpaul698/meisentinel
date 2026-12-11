@@ -207,6 +207,7 @@
     .risk-low  { background: #DCFCE7; color: #16A34A; }
     .risk-med  { background: #FEF3C7; color: #D97706; }
     .risk-high { background: #FEE2E2; color: #DC2626; }
+    .risk-inconc { background: #F1F5F9; color: #475569; }
 
     /* ── Stat row ────────────────────────────────────── */
     .stat-row {
@@ -285,6 +286,7 @@
     .verdict.low  { background: #F0FDF4; border: 1px solid #BBF7D0; }
     .verdict.med  { background: #FFFBEB; border: 1px solid #FDE68A; }
     .verdict.high { background: #FFF1F2; border: 1px solid #FECDD3; }
+    .verdict.inconc { background: #F8FAFC; border: 1px solid #CBD5E1; }
     .verdict-icon { font-size: 18px; }
     .verdict-label {
       font-size: 12px; font-weight: 600; font-family: 'DM Mono', monospace;
@@ -293,6 +295,7 @@
     .verdict-label.low  { color: #16A34A; }
     .verdict-label.med  { color: #D97706; }
     .verdict-label.high { color: #DC2626; }
+    .verdict-label.inconc { color: #475569; }
     .verdict-desc { font-size: 12px; color: #475569; }
 
     /* ── Error state ─────────────────────────────────── */
@@ -599,6 +602,7 @@
         type:      (data.type     || 'file').toUpperCase(),
         score:     data.risk_score || 0,
         label:     data.risk_label || '—',
+        verdict:   data.verdict   || '',
         sha256:    data.sha256    || '',
         summary:   data.summary   || '',
         vt_stats:  data.vt_stats  || {},
@@ -633,7 +637,13 @@
 
     /* Ring / badge color */
     let ringColor, badgeClass, verdictClass, verdictIcon, verdictText, verdictDesc;
-    if (score >= 70) {
+    const inconclusive = data.verdict === 'INCONCLUSIVE';
+    if (inconclusive) {
+      ringColor = '#64748B'; badgeClass = 'risk-inconc'; verdictClass = 'inconc';
+      verdictIcon = '❔'; verdictText = 'INCONCLUSIVE — MANUAL REVIEW';
+      verdictDesc = 'Not enough usable evidence: one or more providers failed or returned nothing. '
+                  + 'This is NOT a clean result. Re-scan later or review manually.';
+    } else if (score >= 70) {
       ringColor = '#DC2626'; badgeClass = 'risk-high'; verdictClass = 'high';
       verdictIcon = '🚨'; verdictText = 'HIGH RISK — ESCALATED';
       verdictDesc = 'Flagged immediately. Specialist team notified. Manual deep-dive required.';
@@ -651,14 +661,21 @@
     /* Populate */
     document.getElementById('res-score').textContent  = score;
     document.getElementById('res-score').style.color  = ringColor;
-    document.getElementById('res-target').innerHTML   =
-      `${target}<span class="result-type-tag">${type}</span>`;
+    const resTarget = document.getElementById('res-target');
+    resTarget.textContent = target;  // untrusted: never innerHTML
+    const typeTag = document.createElement('span');
+    typeTag.className = 'result-type-tag';
+    typeTag.textContent = type;
+    resTarget.appendChild(typeTag);
     document.getElementById('res-sha').textContent    = sha ? `SHA-256 · ${sha.slice(0,20)}…` : '';
     document.getElementById('res-summary').textContent = summ;
 
     const badge = document.getElementById('res-badge');
     badge.className = `risk-badge ${badgeClass}`;
-    badge.innerHTML = `<span class="risk-badge-dot"></span>${label}`;
+    badge.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = 'risk-badge-dot';
+    badge.append(dot, document.createTextNode(label));
 
     document.getElementById('s-mal').textContent = stats.malicious  || 0;
     document.getElementById('s-sus').textContent = stats.suspicious || 0;
@@ -675,7 +692,7 @@
 
     /* Tier 4 routing */
     setTier(1, 'done'); setTier(2, 'done'); setTier(3, 'done');
-    if (score < 85) setTier(4, 'pending'); else setTier(4, 'done');
+    if (inconclusive || score >= 35) setTier(4, 'pending'); else setTier(4, 'done');
 
     hideLoading();
     document.getElementById('result-card').classList.add('visible');

@@ -125,6 +125,7 @@ body { font-family: 'DM Sans', sans-serif; background: #F7F8FA; color: #0F1923; 
 .s-auto   { background: #DCFCE7; color: #16A34A; }
 .s-review { background: #FEF3C7; color: #D97706; }
 .s-high   { background: #FEE2E2; color: #DC2626; }
+.s-inconc { background: #F1F5F9; color: #475569; }
 .td-time { font-family: 'DM Mono', monospace; font-size: 10px; color: #94A3B8; white-space: nowrap; }
 .td-link  { font-size: 12px; font-weight: 500; color: #3B82F6; text-decoration: none; }
 .td-link:hover { color: #2563EB; }
@@ -164,6 +165,7 @@ body { font-family: 'DM Sans', sans-serif; background: #F7F8FA; color: #0F1923; 
 .ai-safe   { background: #DCFCE7; }
 .ai-warn   { background: #FEF3C7; }
 .ai-danger { background: #FEE2E2; }
+.ai-inconc { background: #F1F5F9; }
 .act-name { font-size: 12px; font-weight: 500; color: #0F1923; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .act-meta { font-family: 'DM Mono', monospace; font-size: 10px; color: #94A3B8; margin-top: 2px; }
 
@@ -318,10 +320,20 @@ document.getElementById('dash-date').textContent =
   now.toLocaleDateString('en-US', { weekday:'long', year:'numeric', month:'long', day:'numeric' });
 
 /* ── Helpers ──────────────────────────────────── */
+function esc(v){
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function scoreColor(s){ return s>=70?'#EF4444':s>=35?'#F59E0B':'#22C55E'; }
-function scanStatus(score){ return score>=70?'high':score>=35?'review':'auto'; }
+function scanColor(scan){ return scan.verdict==='INCONCLUSIVE' ? '#64748B' : scoreColor(scan.score); }
+// INCONCLUSIVE (providers failed / no usable evidence) is never auto-resolved.
+function scanStatus(scan){
+  if(scan.verdict==='INCONCLUSIVE') return 'inconclusive';
+  return scan.score>=70?'high':scan.score>=35?'review':'auto';
+}
+function needsReview(scan){ const st = scanStatus(scan); return st==='review' || st==='inconclusive'; }
 function statusBadge(s){
-  const map = { auto:['s-auto','Auto-resolved'], review:['s-review','Pending review'], high:['s-high','High risk'] };
+  const map = { auto:['s-auto','Auto-resolved'], review:['s-review','Pending review'], high:['s-high','High risk'],
+                inconclusive:['s-inconc','Inconclusive'] };
   return map[s] || ['s-auto','—'];
 }
 function timeAgo(iso){
@@ -344,9 +356,9 @@ function computeKPIs(scans){
   // Only count scans from last 30 days
   const cutoff = Date.now() - 30*24*60*60*1000;
   const recent = scans.filter(s => new Date(s.timestamp) > cutoff);
-  const auto   = recent.filter(s => s.score < 35).length;
-  const review = recent.filter(s => s.score >= 35 && s.score < 70).length;
-  const high   = recent.filter(s => s.score >= 70).length;
+  const auto   = recent.filter(s => scanStatus(s) === 'auto').length;
+  const review = recent.filter(needsReview).length;
+  const high   = recent.filter(s => scanStatus(s) === 'high').length;
   return { total: recent.length, auto, review, high };
 }
 
@@ -378,7 +390,7 @@ let allScans = [];
 
 function renderTable(scans){
   const tbody = document.getElementById('scan-tbody');
-  const list = currentFilter==='all' ? scans : scans.filter(s=>scanStatus(s.score)===currentFilter);
+  const list = currentFilter==='all' ? scans : scans.filter(s=> currentFilter==='review' ? needsReview(s) : scanStatus(s)===currentFilter);
   if(!list.length && scans.length === 0){
     tbody.innerHTML = `<tr><td colspan="5" class="empty-state"><p>No scans yet. <a href="portal.html">Run your first scan →</a></p></td></tr>`;
     return;
@@ -388,14 +400,16 @@ function renderTable(scans){
     return;
   }
   tbody.innerHTML = list.map(s=>{
-    const status = scanStatus(s.score);
+    const status = scanStatus(s);
     const [cls,lbl] = statusBadge(status);
-    const col = scoreColor(s.score);
+    const col = scanColor(s);
     const ago = timeAgo(s.timestamp);
-    const shortTarget = s.target.length > 36 ? s.target.slice(0,34)+'…' : s.target;
+    const target = String(s.target ?? '');
+    const shortTarget = target.length > 36 ? target.slice(0,34)+'…' : target;
+    const score = Number(s.score) || 0;
     return `<tr>
-      <td><div class="td-name" title="${s.target}">${shortTarget}</div><div class="td-type">${s.type}</div></td>
-      <td><div class="score-pill"><div class="score-dot" style="background:${col}"></div><span style="color:${col}">${s.score}</span><span style="color:#94A3B8;font-size:10px">/100</span></div></td>
+      <td><div class="td-name" title="${esc(target)}">${esc(shortTarget)}</div><div class="td-type">${esc(s.type)}</div></td>
+      <td><div class="score-pill"><div class="score-dot" style="background:${col}"></div><span style="color:${col}">${score}</span><span style="color:#94A3B8;font-size:10px">/100</span></div></td>
       <td><span class="status-badge ${cls}">${lbl}</span></td>
       <td class="td-time">${ago}</td>
       <td><a href="portal.html" class="td-link">Re-scan →</a></td>
@@ -421,9 +435,10 @@ function renderChart(scans){
     const sd = new Date(s.timestamp); sd.setHours(0,0,0,0);
     const bucket = buckets.find(b=>b.date.getTime()===sd.getTime());
     if(!bucket) return;
-    if(s.score>=70) bucket.h++;
-    else if(s.score>=35) bucket.r++;
-    else bucket.c++;
+    const st = scanStatus(s);
+    if(st==='high') bucket.h++;
+    else if(st==='auto') bucket.c++;
+    else bucket.r++;
   });
   const maxH = 68;
   const maxTotal = Math.max(...buckets.map(b=>b.c+b.r+b.h), 1);
@@ -453,16 +468,18 @@ function renderActivity(scans){
   }
   const feed = scans.slice(0,5);
   document.getElementById('activity-feed').innerHTML = feed.map(s=>{
-    const status = scanStatus(s.score);
-    const icon   = status==='auto'?'✓':status==='review'?'!':'✕';
-    const cls    = status==='auto'?'ai-safe':status==='review'?'ai-warn':'ai-danger';
-    const lbl    = status==='auto'?'Auto-resolved':status==='review'?'Assigned to analyst':'High risk escalated';
-    const short  = s.target.length>32 ? s.target.slice(0,30)+'…' : s.target;
+    const status = scanStatus(s);
+    const icon   = {auto:'✓', review:'!', inconclusive:'?', high:'✕'}[status];
+    const cls    = {auto:'ai-safe', review:'ai-warn', inconclusive:'ai-inconc', high:'ai-danger'}[status];
+    const lbl    = {auto:'Auto-resolved', review:'Assigned to analyst',
+                    inconclusive:'Inconclusive — manual review', high:'High risk escalated'}[status];
+    const target = String(s.target ?? '');
+    const short  = target.length>32 ? target.slice(0,30)+'…' : target;
     return `<div class="activity-item">
       <div class="act-icon ${cls}">${icon}</div>
       <div style="flex:1;min-width:0;">
-        <div class="act-name" title="${s.target}">${short}</div>
-        <div class="act-meta">Score ${s.score} · ${lbl} · ${timeAgo(s.timestamp)}</div>
+        <div class="act-name" title="${esc(target)}">${esc(short)}</div>
+        <div class="act-meta">Score ${Number(s.score) || 0} · ${lbl} · ${esc(timeAgo(s.timestamp))}</div>
       </div>
     </div>`;
   }).join('');
