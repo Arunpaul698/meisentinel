@@ -7,3 +7,7 @@ venv/
 dist/
 build/
 *.log
+# Local data stores (RAG DB etc.) — never commit or serve
+*.db
+*.sqlite
+*.sqlite3

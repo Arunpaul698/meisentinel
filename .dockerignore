@@ -1,0 +1,12 @@
+# Keep secrets, VCS metadata and local data out of the container image
+.env
+.env.*
+!.env.example
+.git
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.py[cod]
+.venv/
+venv/
