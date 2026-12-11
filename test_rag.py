@@ -20,7 +20,7 @@ class TestRagSystem(unittest.TestCase):
     def test_database_initialization(self):
         """Verifies that the RAG SQLite tables initialize correctly."""
         self.assertTrue(os.path.exists(self.db_path))
-        stats = self.rag.get_stats()
+        stats = self.rag.get_stats(["global"])
         self.assertEqual(stats["total_chunks"], 0)
         self.assertEqual(stats["total_documents"], 0)
 
@@ -54,12 +54,14 @@ class TestRagSystem(unittest.TestCase):
         content = "This is a detailed mock report containing mitigation recommendations for curl SOCKS5 heap overflow."
         
         # Ingest
-        loop = asyncio.get_event_loop()
-        chunks_added = loop.run_until_complete(self.rag.ingest_document(title, content))
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        result = loop.run_until_complete(self.rag.ingest_document(title, content))
+        chunks_added = result["chunks_ingested"]
         self.assertTrue(chunks_added > 0)
 
         # Check stats
-        stats = self.rag.get_stats()
+        stats = self.rag.get_stats(["global"])
         self.assertEqual(stats["total_documents"], 1)
         self.assertEqual(stats["total_chunks"], chunks_added)
 

@@ -151,7 +151,7 @@ class FileScanResponse(BaseModel):
     )
     vt_note: Optional[str] = Field(
         None,
-        description="Set when VirusTotal used hash-only lookup instead of file upload (e.g. file >32MB)",
+        description="Set when VirusTotal used hash-only lookup instead of file upload (the default unless allow_upload=true, and always for files >32MB)",
     )
 
 

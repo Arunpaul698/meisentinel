@@ -88,8 +88,16 @@ Cloud Console (for the redirect URI) all depend on the exact paths:
 - `POST /scan/url` — URL scan (VT + threat intel), streaming
 - `POST /upload/chunk` — chunked upload step (large files)
 - `POST /upload/finalize` — reassemble chunks + run full scan, streaming
-- `POST /report/pdf` — generate ReportLab PDF from scan JSON
+- `POST /report/pdf` — generate ReportLab PDF from a **stored** assessment
+  (`{"assessment_id": ...}` returned by a web scan). Client scan JSON is
+  rejected (422) — never render client-supplied results.
 - `GET  /health` — status + which keys are configured
+
+**Admin / knowledge base** (admin bearer token, `MEISENTIS_ADMIN_TOKEN`,
+fails closed when unset):
+- `POST /scan/remediate`, `GET /scan/remediate/status`
+- `POST /rag/ingest` — validated, size-limited, provenance-tagged
+- `POST /rag/query`, `GET /rag/stats` — public, tenant-scoped, rate-limited
 
 **Workspace OAuth audit:**
 - `GET /workspace/auth-url` — returns Google consent URL + stashes CSRF state
@@ -166,7 +174,18 @@ ephemeral state stores:
    right now (re-auth recovers), but if you ever scale to multi-replica,
    this dict has to move out of process.
 
-If you "fix" either of these by introducing a database without an explicit
+3. **`ASSESSMENTS` (`assessments.py`)** — completed web scans, 1-hour TTL,
+   1000 items, tenant-scoped (anonymous results also bound to hashed client
+   IP). `/report/pdf` renders only from here.
+
+4. **Rate limiter + daily budgets (`ratelimit.py`)** — per-identity request
+   limits and VT/Claude daily caps. In-process: reset on restart, not
+   shared across replicas.
+
+Identity is a minimal API-key layer (`identity.py`, `MEISENTIS_API_KEYS`,
+header `X-API-Key`). No key → `anonymous` tenant. It is not user auth.
+
+If you "fix" any of these by introducing a database without an explicit
 decision, you've changed the deployment model. Don't.
 
 ## Claude integration specifics
@@ -278,13 +297,21 @@ These deserve a slow re-read before any change:
   make it fail open when `MEISENTIS_ADMIN_TOKEN` is unset.
 - Widen `PUBLIC_FRONTEND_FILES` (static mount allowlist) to anything that
   isn't a public frontend asset. The app root contains source and `.git`.
+- Upload files to VirusTotal by default. Hash-only is the default;
+  upload only with explicit opt-in (`vt_upload` form field / MCP
+  `allow_upload`).
+- Let `/report/pdf` accept client-supplied scan data.
+- Call `rag_system.retrieve()` / `get_stats()` without an explicit tenant
+  list, or return/prompt with quarantined (`trusted=0`) RAG chunks. RAG
+  text in prompts must stay inside `<rag_document>` with the guard line.
+- Call VirusTotal or Claude from a new code path without `charge_vt` /
+  `charge_claude`.
 
 ## Known issues / debt (don't silently fix — flag and ask)
 
-- **No rate limiting on `/scan/*` or `/upload/*`.** VirusTotal free tier is
-  4 req/min; a single abusive client could exhaust the key. Worth fixing,
-  but how to fix (Render-level? FastAPI middleware? API-key tier system?)
-  is a product decision.
+- **Rate limiting is in-process only** (`ratelimit.py`). Fine for one
+  instance; multi-replica needs a shared store. VT polling calls are not
+  counted against the VT budget.
 - **`_CHUNK_DIR` has no orphan cleanup.** Sessions that don't finalize
   leave dirs behind in tempdir. Render's free tier resets on spin-down,
   so this isn't urgent — but it would matter on a paid tier.
