@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 
 # Isolate the RAG DB and configure auth/CORS BEFORE importing main, since
 # main reads these at import time.
@@ -87,6 +88,99 @@ class TestStaticMount(unittest.TestCase):
             self.assertFalse(os.path.abspath(rag.default_db_path()).startswith(APP_DIR + os.sep))
         finally:
             os.environ["MEISENTIS_RAG_DB_PATH"] = saved
+
+
+
+REMEDIATE_BODY = {
+    "repo_url": "https://github.com/example/repo",
+    "manifest_path": "requirements.txt",
+    "github_token": "ghp_dummy_not_real",
+}
+
+
+class TestRemediationAuth(unittest.TestCase):
+    """/scan/remediate* must require the admin bearer token."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        # Never run the real pipeline (git clone / npx) from tests.
+        p = patch.object(main, "execute_remediation_pipeline", new=AsyncMock())
+        self.pipeline = p.start()
+        self.addCleanup(p.stop)
+        t = patch.object(main, "MEISENTIS_ADMIN_TOKEN", "test-admin-token")
+        t.start()
+        self.addCleanup(t.stop)
+
+    def test_unauthenticated_remediate_rejected(self):
+        r = self.client.post("/scan/remediate", json=REMEDIATE_BODY)
+        self.assertEqual(r.status_code, 401)
+        self.pipeline.assert_not_called()
+
+    def test_wrong_token_rejected(self):
+        for hdr in ["Bearer wrong", "Bearer ", "Basic dGVzdDp0ZXN0", "test-admin-token"]:
+            with self.subTest(hdr=hdr):
+                r = self.client.post("/scan/remediate", json=REMEDIATE_BODY,
+                                     headers={"Authorization": hdr})
+                self.assertIn(r.status_code, (401, 403))
+        self.pipeline.assert_not_called()
+
+    def test_cross_origin_unauthenticated_rejected(self):
+        r = self.client.post("/scan/remediate", json=REMEDIATE_BODY,
+                             headers={"Origin": "https://evil.example"})
+        self.assertEqual(r.status_code, 401)
+        self.pipeline.assert_not_called()
+
+    def test_disabled_when_token_not_configured(self):
+        with patch.object(main, "MEISENTIS_ADMIN_TOKEN", ""):
+            r = self.client.post("/scan/remediate", json=REMEDIATE_BODY,
+                                 headers={"Authorization": "Bearer "})
+            self.assertEqual(r.status_code, 503)
+            r = self.client.post("/scan/remediate", json=REMEDIATE_BODY,
+                                 headers={"Authorization": "Bearer anything"})
+            self.assertEqual(r.status_code, 503)
+        self.pipeline.assert_not_called()
+
+    def test_authenticated_remediate_and_status_work(self):
+        auth = {"Authorization": "Bearer test-admin-token"}
+        r = self.client.post("/scan/remediate", json=REMEDIATE_BODY, headers=auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        sid = r.json()["session_id"]
+        self.pipeline.assert_called_once()
+
+        self.assertEqual(
+            self.client.get("/scan/remediate/status", params={"session_id": sid}).status_code, 401)
+        r = self.client.get("/scan/remediate/status", params={"session_id": sid}, headers=auth)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("ghp_dummy_not_real", r.text)
+
+
+class TestExistingAuthFlows(unittest.TestCase):
+    """MCP bearer auth and public endpoints keep working."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def test_health_public(self):
+        self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_mcp_token_enforced_and_accepted(self):
+        with patch.object(main, "MEISENTIS_MCP_TOKEN", "mcp-secret"):
+            self.assertEqual(self.client.get("/mcp/health").status_code, 401)
+            r = self.client.get("/mcp/health", headers={"Authorization": "Bearer mcp-secret"})
+            self.assertEqual(r.status_code, 200)
+
+    def test_mcp_token_does_not_grant_remediation(self):
+        with patch.object(main, "MEISENTIS_MCP_TOKEN", "mcp-secret"), \
+             patch.object(main, "MEISENTIS_ADMIN_TOKEN", "admin-secret"), \
+             patch.object(main, "execute_remediation_pipeline", new=AsyncMock()) as pipe:
+            r = self.client.post("/scan/remediate", json=REMEDIATE_BODY,
+                                 headers={"Authorization": "Bearer mcp-secret"})
+            self.assertEqual(r.status_code, 401)
+            pipe.assert_not_called()
 
 
 if __name__ == "__main__":

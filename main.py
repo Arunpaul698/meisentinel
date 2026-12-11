@@ -43,6 +43,9 @@ app.add_middleware(
 VIRUSTOTAL_API_KEY   = os.getenv("VIRUSTOTAL_API_KEY",   "")
 ANTHROPIC_API_KEY    = os.getenv("ANTHROPIC_API_KEY",    "")
 MEISENTIS_MCP_TOKEN  = os.getenv("MEISENTIS_MCP_TOKEN",  "")
+# Required for /scan/remediate*: those endpoints run an autonomous agent with a
+# caller-supplied GitHub token. Unset → remediation is disabled (fail closed).
+MEISENTIS_ADMIN_TOKEN = os.getenv("MEISENTIS_ADMIN_TOKEN", "")
 GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID",     "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_FRONTEND_URL  = os.getenv("GOOGLE_FRONTEND_URL",  "https://meisentis.com/oauth.html")
@@ -59,6 +62,26 @@ def _require_mcp_token(
         return  # no token configured — open access (dev/local)
     if creds is None or creds.credentials != MEISENTIS_MCP_TOKEN:
         raise HTTPException(status_code=401, detail="Invalid or missing MCP token")
+
+
+def _require_admin_token(
+    creds: Annotated[Optional[HTTPAuthorizationCredentials], Security(_bearer)] = None,
+) -> None:
+    """Bearer auth for privileged endpoints (autonomous remediation).
+
+    Unlike the MCP token this FAILS CLOSED: if MEISENTIS_ADMIN_TOKEN is not
+    configured, the endpoint is disabled rather than open.
+    """
+    if not MEISENTIS_ADMIN_TOKEN:
+        raise HTTPException(status_code=503, detail="Remediation is disabled on this server")
+    if creds is None or not secrets.compare_digest(
+        creds.credentials.encode(), MEISENTIS_ADMIN_TOKEN.encode()
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 # ── VirusTotal ────────────────────────────────────────────────────────────────
@@ -558,7 +581,11 @@ class RemediationRequest(BaseModel):
 
 
 @app.post("/scan/remediate")
-async def trigger_remediation(payload: RemediationRequest, background_tasks: BackgroundTasks):
+async def trigger_remediation(
+    payload: RemediationRequest,
+    background_tasks: BackgroundTasks,
+    _: Annotated[None, Depends(_require_admin_token)],
+):
     if not payload.repo_url or not payload.manifest_path or not payload.github_token:
         raise HTTPException(400, "Missing required parameters")
     
@@ -582,7 +609,10 @@ async def trigger_remediation(payload: RemediationRequest, background_tasks: Bac
 
 
 @app.get("/scan/remediate/status")
-async def get_remediation_status(session_id: str):
+async def get_remediation_status(
+    session_id: str,
+    _: Annotated[None, Depends(_require_admin_token)],
+):
     if session_id not in REMEDIATION_STATUS:
         raise HTTPException(404, "Remediation session not found")
     return REMEDIATION_STATUS[session_id]
