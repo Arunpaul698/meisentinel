@@ -73,6 +73,9 @@
     .dz-title { font-size: 14px; font-weight: 600; color: #0F1923; margin-bottom: 4px; }
     .dz-sub   { font-size: 12px; color: #94A3B8; }
     .dz-sub span { color: #3B82F6; font-weight: 500; }
+    .vt-optin { display: flex; gap: 8px; align-items: flex-start; margin: 12px 2px 0; font-size: 12px; color: #64748B; line-height: 1.5; cursor: pointer; }
+    .vt-optin input { margin-top: 2px; }
+    .vt-note { font-size: 12px; color: #92400E; background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 6px; padding: 8px 10px; margin-top: 10px; display: none; }
     .dz-filename {
       margin-top: 10px; font-family: 'DM Mono', monospace;
       font-size: 12px; color: #0F1923; background: #E8ECF0;
@@ -348,6 +351,10 @@
         <div class="dz-filename" id="dz-filename" style="display:none;"></div>
       </label>
       <input type="file" id="file-input" onchange="handleFileSelect(event)" />
+      <label class="vt-optin" for="vt-upload">
+        <input type="checkbox" id="vt-upload" />
+        <span>Upload the file to VirusTotal for a full AV scan. Uploaded files are shared with VirusTotal and its security partners. Leave unchecked to check the file's hash only (the file stays private).</span>
+      </label>
       <button class="file-scan-btn inactive" id="file-scan-btn" onclick="runFileScan()">
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
           <circle cx="6" cy="6" r="4.5" stroke="white" stroke-width="1.4"/>
@@ -438,6 +445,7 @@
     <div class="summary-section">
       <div class="section-label">AI Assessment</div>
       <div class="summary-text" id="res-summary">—</div>
+      <div class="vt-note" id="res-vt-note"></div>
     </div>
 
     <!-- Verdict banner -->
@@ -612,6 +620,9 @@
     const type   = (data.type     || 'file').toUpperCase();
     const sha    = data.sha256    || '';
     const summ   = data.summary   || 'No AI summary available.';
+    const vtNote = document.getElementById('res-vt-note');
+    vtNote.textContent   = data.note || '';
+    vtNote.style.display = data.note ? 'block' : 'none';
 
     /* Score ring */
     const circ = 2 * Math.PI * 30; // 188.5
@@ -693,12 +704,14 @@
 
     try {
       let data;
+      const vtUpload = document.getElementById('vt-upload').checked;
       if (selectedFile.size <= DIRECT_LIMIT) {
         // ── Small file: direct upload ──────────────────────────
-        showLoading('Uploading to VirusTotal…');
+        showLoading(vtUpload ? 'Uploading to VirusTotal…' : 'Analysing file (VirusTotal hash lookup)…');
         setTier(1, 'done'); setTier(2, 'pending');
         const form = new FormData();
         form.append('file', selectedFile);
+        form.append('vt_upload', vtUpload ? 'true' : 'false');
         data = await _fetchScan(`${BACKEND}/scan/file`, { method: 'POST', body: form });
       } else {
         // ── Large file: chunked upload ─────────────────────────
@@ -724,6 +737,7 @@
         form.append('session_id',   sessionId);
         form.append('filename',     selectedFile.name);
         form.append('total_chunks', totalChunks);
+        form.append('vt_upload',    vtUpload ? 'true' : 'false');
         data = await _fetchScan(`${BACKEND}/upload/finalize`, { method: 'POST', body: form });
       }
 

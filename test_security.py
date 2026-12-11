@@ -517,5 +517,65 @@ class TestScanRateLimitsAndSpend(unittest.TestCase):
         failing_client.assert_not_called()
 
 
+
+class TestVirusTotalHashOnlyDefault(unittest.TestCase):
+    """Files are only uploaded to VirusTotal on explicit opt-in."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        self.mocks = _mock_scan_providers(self)
+
+    def _scan(self, **form):
+        return self.client.post("/scan/file", files={"file": ("a.txt", b"hello")}, data=form)
+
+    def test_web_default_is_hash_only(self):
+        r = self._scan()
+        self.assertEqual(r.status_code, 200)
+        body = _last_json(r)
+        self.mocks["vt_scan_file"].assert_not_called()
+        self.mocks["vt_lookup_hash"].assert_awaited_once_with(hashlib.sha256(b"hello").hexdigest())
+        self.assertEqual(body["vt_mode"], "hash_lookup")
+        self.assertTrue(body["note"])
+
+    def test_web_explicit_false_is_hash_only(self):
+        self._scan(vt_upload="false")
+        self.mocks["vt_scan_file"].assert_not_called()
+
+    def test_web_opt_in_uploads(self):
+        body = _last_json(self._scan(vt_upload="true"))
+        self.mocks["vt_scan_file"].assert_awaited_once()
+        self.assertEqual(body["vt_mode"], "upload")
+
+    def test_chunked_default_is_hash_only(self):
+        sid = "vt-default-0001"
+        self.addCleanup(shutil.rmtree, main._CHUNK_DIR / sid, True)
+        self.client.post("/upload/chunk", data={"session_id": sid, "chunk_index": 0, "total_chunks": 1},
+                         files={"chunk": ("f", b"data")})
+        r = self.client.post("/upload/finalize", data={"session_id": sid, "filename": "f", "total_chunks": 1})
+        self.assertEqual(r.status_code, 200)
+        self.mocks["vt_scan_file"].assert_not_called()
+
+    def test_mcp_default_is_hash_only_and_opt_in_uploads(self):
+        import base64
+        body = {"filename": "a.txt", "content_base64": base64.b64encode(b"hello").decode()}
+        r = self.client.post("/mcp/scan/file", json=body)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.mocks["vt_scan_file"].assert_not_called()
+        self.assertTrue(r.json()["vt_note"])
+        r = self.client.post("/mcp/scan/file", json={**body, "allow_upload": True})
+        self.assertEqual(r.status_code, 200)
+        self.mocks["vt_scan_file"].assert_awaited_once()
+
+    def test_over_32mb_never_uploaded_even_with_opt_in(self):
+        big = b"\0" * (main._VT_DIRECT_LIMIT + 1)
+        coro, mode, note = main.vt_file_check(big, "big.bin", "0" * 64, allow_upload=True)
+        coro.close()
+        self.assertEqual(mode, "hash_lookup")
+        self.mocks["vt_scan_file"].assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

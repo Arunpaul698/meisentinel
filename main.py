@@ -231,6 +231,25 @@ async def vt_scan_url(url: str) -> dict:
         return await vt_poll(client, analysis_id)
 
 
+VT_NOTE_HASH_ONLY = (
+    "VirusTotal hash-only lookup — the file was not uploaded. "
+    "Opt in to upload for files VirusTotal has not seen before."
+)
+VT_NOTE_TOO_LARGE = "VT hash-only lookup (file >32MB)"
+
+
+def vt_file_check(file_bytes: bytes, filename: str, sha256: str, allow_upload: bool):
+    """Choose how VirusTotal sees a file. Returns (coroutine, mode, note).
+
+    Default is hash-only: uploading shares the file with VirusTotal and its
+    partners, so it only happens when the caller explicitly opts in.
+    """
+    if allow_upload and len(file_bytes) <= _VT_DIRECT_LIMIT:
+        return vt_scan_file(file_bytes, filename), "upload", None
+    note = VT_NOTE_TOO_LARGE if allow_upload else VT_NOTE_HASH_ONLY
+    return vt_lookup_hash(sha256), "hash_lookup", note
+
+
 # ── Risk scoring ──────────────────────────────────────────────────────────────
 
 def compute_risk_score(
@@ -414,7 +433,14 @@ class ScanFileBase64Request(BaseModel):
         ...,
         description=(
             "Base64-encoded file bytes. Max decoded size: 500 MB. "
-            "Files >32 MB use hash-only VirusTotal lookup; all other dims run normally."
+            "VirusTotal uses a hash-only lookup unless allow_upload is true; all other dims run normally."
+        ),
+    )
+    allow_upload: bool = Field(
+        False,
+        description=(
+            "Upload the file to VirusTotal (shares it with VirusTotal and its partners). "
+            "Default false: hash-only lookup. Files >32 MB are always hash-only."
         ),
     )
 
@@ -602,6 +628,7 @@ async def upload_finalize(
     session_id: str = Form(...),
     filename: str = Form(...),
     total_chunks: int = Form(...),
+    vt_upload: bool = Form(False),
 ):
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not set on server")
@@ -627,11 +654,8 @@ async def upload_finalize(
     sha256 = hashlib.sha256(file_bytes).hexdigest()
     charge_vt(ident)
 
-    # Files > 32 MB: hash-only VT lookup; smaller files upload to VT
-    if len(file_bytes) > _VT_DIRECT_LIMIT:
-        vt_task = vt_lookup_hash(sha256)
-    else:
-        vt_task = vt_scan_file(file_bytes, filename)
+    # Hash-only unless the user opted in; >32 MB is always hash-only
+    vt_task, vt_mode, vt_note = vt_file_check(file_bytes, filename, sha256, vt_upload)
 
     vt_stats, static, threat, signing, sca = await asyncio.gather(
         vt_task,
@@ -658,7 +682,8 @@ async def upload_finalize(
             "risk_label":      label,
             "risk_color":      color,
             "summary":         summary,
-            "note":            "VT hash-only lookup (file >32MB)" if len(file_bytes) > _VT_DIRECT_LIMIT else None,
+            "vt_mode":         vt_mode,
+            "note":            vt_note,
         }
     return await _stream_json(_finalize_scan())
 
@@ -667,6 +692,7 @@ async def upload_finalize(
 async def scan_file(
     ident: Annotated[Identity, Depends(rate_limit("scan"))],
     file: UploadFile = File(...),
+    vt_upload: bool = Form(False),
 ):
     if not VIRUSTOTAL_API_KEY:
         raise HTTPException(400, "VIRUSTOTAL_API_KEY not set on server")
@@ -674,10 +700,11 @@ async def scan_file(
     file_bytes = await file.read()
     sha256     = hashlib.sha256(file_bytes).hexdigest()
     filename   = file.filename
+    vt_task, vt_mode, vt_note = vt_file_check(file_bytes, filename, sha256, vt_upload)
 
     async def _do():
         vt_stats, static, threat, signing, sca = await asyncio.gather(
-            vt_scan_file(file_bytes, filename),
+            vt_task,
             analyze_static(file_bytes, filename),
             lookup_hash(sha256),
             check_signing(file_bytes, filename),
@@ -699,6 +726,8 @@ async def scan_file(
             "risk_label":      label,
             "risk_color":      color,
             "summary":         summary,
+            "vt_mode":         vt_mode,
+            "note":            vt_note,
         }
     return await _stream_json(_do())
 
@@ -1087,7 +1116,8 @@ async def scan_hash_mcp(
     summary="Full 5-dimension file security scan",
     description=(
         "Upload a file as base64 for comprehensive security analysis across all available dimensions:\n"
-        "- Dim 1: VirusTotal multi-engine AV scan (files ≤32 MB uploaded; >32 MB uses hash-only lookup)\n"
+        "- Dim 1: VirusTotal multi-engine AV verdict — hash-only lookup by default; the file is uploaded "
+        "only when allow_upload=true (≤32 MB)\n"
         "- Dim 3: Static binary analysis — YARA rules + PE header inspection\n"
         "- Dim 4: Authenticode code-signing validation (PE files only)\n"
         "- Dim 5: Software Composition Analysis — CVE lookup via OSV for package manifests\n"
@@ -1115,11 +1145,7 @@ async def scan_file_base64_mcp(
 
     sha256 = hashlib.sha256(file_bytes).hexdigest()
 
-    vt_task = (
-        vt_lookup_hash(sha256)
-        if len(file_bytes) > _VT_DIRECT_LIMIT
-        else vt_scan_file(file_bytes, req.filename)
-    )
+    vt_task, _vt_mode, vt_note = vt_file_check(file_bytes, req.filename, sha256, req.allow_upload)
 
     vt_stats_raw, static_raw, threat_raw, signing_raw, sca_raw = await asyncio.gather(
         vt_task,
@@ -1145,7 +1171,7 @@ async def scan_file_base64_mcp(
         sca=_build_sca_model(sca_raw),
         summary=f"<scanned_content>{summary}</scanned_content>",
         dimensions_run=["virustotal", "static_analysis", "code_signing", "sca", "threat_intel"],
-        vt_note="VT hash-only lookup (file >32 MB)" if len(file_bytes) > _VT_DIRECT_LIMIT else None,
+        vt_note=vt_note,
     )
 
 
