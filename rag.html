@@ -228,6 +228,18 @@
           <span id="ragStats" class="stat-badge">0 document chunks</span>
         </div>
         <div class="form-group">
+          <label class="form-label">Admin Token</label>
+          <input type="password" id="adminToken" class="input-field" autocomplete="off" placeholder="Required to ingest documents">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Tenant (optional)</label>
+          <input type="text" id="docTenant" class="input-field" placeholder="Leave blank to share with everyone (global)">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Source (optional)</label>
+          <input type="text" id="docSource" class="input-field" placeholder="e.g. URL, ticket id or author">
+        </div>
+        <div class="form-group">
           <label class="form-label">Document Title</label>
           <input type="text" id="docTitle" class="input-field" placeholder="e.g. CVE-2023-38545 Remediation Guide">
         </div>
@@ -259,8 +271,15 @@
   async function ingestPlaybook() {
     const title = document.getElementById('docTitle').value.trim();
     const content = document.getElementById('docContent').value.trim();
+    const token = document.getElementById('adminToken').value.trim();
+    const tenant = document.getElementById('docTenant').value.trim();
+    const source = document.getElementById('docSource').value.trim();
     const btn = document.getElementById('btnIngest');
 
+    if (!token) {
+      alert("An admin token is required to ingest documents.");
+      return;
+    }
     if (!title || !content) {
       alert("Please fill in both the Title and the Content fields.");
       return;
@@ -272,12 +291,19 @@
     try {
       const res = await fetch(`${BACKEND}/rag/ingest`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, content })
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ title, content, ...(tenant ? { tenant_id: tenant } : {}), ...(source ? { source } : {}) })
       });
 
-      if (res.ok) {
-        alert("Document successfully ingested and cached into the RAG vector index!");
+      if (res.status === 401 || res.status === 503) {
+        alert(res.status === 401 ? "Invalid admin token." : "Ingestion is disabled on this server.");
+      } else if (res.ok) {
+        const data = await res.json();
+        if (data.status === "quarantined") {
+          alert(`Document stored but QUARANTINED (not used for answers): ${data.quarantine_reasons.join(", ")}`);
+        } else {
+          alert("Document successfully ingested and cached into the RAG vector index!");
+        }
         document.getElementById('docTitle').value = "";
         document.getElementById('docContent').value = "";
         fetchStats();
@@ -323,14 +349,22 @@
           data.results.forEach(r => {
             const item = document.createElement('div');
             item.className = "result-item";
-            item.innerHTML = `
-              <div class="result-meta">
-                <span>RAG Record ID: #${r.id}</span>
-                <span class="result-score">Confidence Score: ${(r.score * 100).toFixed(2)}%</span>
-              </div>
-              <div class="result-doc-title">${r.title}</div>
-              <div class="result-text">${r.content}</div>
-            `;
+            // Build with textContent: titles/content are stored user data (no innerHTML → no XSS)
+            const meta = document.createElement('div');
+            meta.className = "result-meta";
+            const idEl = document.createElement('span');
+            idEl.textContent = `RAG Record ID: #${r.id}`;
+            const scoreEl = document.createElement('span');
+            scoreEl.className = "result-score";
+            scoreEl.textContent = `Confidence Score: ${(Number(r.score) * 100).toFixed(2)}%`;
+            meta.append(idEl, scoreEl);
+            const titleEl = document.createElement('div');
+            titleEl.className = "result-doc-title";
+            titleEl.textContent = r.title;
+            const textEl = document.createElement('div');
+            textEl.className = "result-text";
+            textEl.textContent = r.content;
+            item.append(meta, titleEl, textEl);
             container.appendChild(item);
           });
         } else {
