@@ -187,6 +187,7 @@ def _sync_analyze(file_bytes: bytes, filename: str) -> dict:
         "findings": deduped,
         "score_contribution": score,
         "engines_available": {"pefile": _pefile_ok, "yara": _yara_ok},
+        "status": "ok" if (_pefile_ok or _yara_ok) else "unavailable",
     }
 
 

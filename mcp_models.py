@@ -120,17 +120,51 @@ class SCAResult(BaseModel):
     score_contribution: int = Field(0, description="0-100 contribution to the blended risk score")
 
 
-class FileScanResponse(BaseModel):
+RiskTier = Literal["GREEN", "YELLOW", "RED", "INCONCLUSIVE"]
+Verdict = Literal["LOW", "MEDIUM", "HIGH", "INCONCLUSIVE"]
+
+
+class AssessmentFields(BaseModel):
+    """Evidence/verdict fields shared by every scan response."""
+    verdict: Optional[Verdict] = Field(
+        None,
+        description=(
+            "LOW / MEDIUM / HIGH, or INCONCLUSIVE when providers failed or returned no usable "
+            "evidence (also when the result would be LOW without VirusTotal reputation). "
+            "INCONCLUSIVE is NOT a clean result."
+        ),
+    )
+    dimensions_used: list[str] = Field(
+        default_factory=list,
+        description="Dimensions that produced usable evidence and were blended into risk_score",
+    )
+    dimensions_unavailable: dict[str, str] = Field(
+        default_factory=dict,
+        description="Dimensions that ran but produced no usable evidence → reason (error, timeout, unknown hash…)",
+    )
+    floors_applied: list[str] = Field(
+        default_factory=list,
+        description="Minimum-score floors that raised the score (e.g. vt_majority_consensus → ≥70)",
+    )
+
+
+class FileScanResponse(AssessmentFields):
     """Complete 5-dimension security assessment result for a file."""
     target: str = Field(..., description="Filename or identifier of the scanned file")
     sha256: str = Field(..., description="SHA-256 hash of the scanned file")
     risk_score: int = Field(
         ...,
-        description="Blended 0-100 risk score. Thresholds: 0-34=GREEN, 35-69=YELLOW, 70-100=RED",
+        description=(
+            "0-100 score blended over dimensions with usable evidence. "
+            "Thresholds: 0-34=GREEN, 35-69=YELLOW, 70-100=RED; see verdict for INCONCLUSIVE"
+        ),
     )
-    risk_tier: Literal["GREEN", "YELLOW", "RED"] = Field(
+    risk_tier: RiskTier = Field(
         ...,
-        description="GREEN=safe to proceed, YELLOW=escalate for human review, RED=block immediately",
+        description=(
+            "GREEN=safe to proceed, YELLOW=escalate for human review, RED=block immediately, "
+            "INCONCLUSIVE=providers failed or returned no usable evidence — not safe, re-scan or review manually"
+        ),
     )
     vt_stats: VTStats
     static_analysis: Optional[StaticAnalysisResult] = None
@@ -155,13 +189,16 @@ class FileScanResponse(BaseModel):
     )
 
 
-class UrlScanResponse(BaseModel):
+class UrlScanResponse(AssessmentFields):
     """Security assessment for a URL (Dim 1 VirusTotal + Dim 6 threat intel)."""
     target: str = Field(..., description="The URL that was scanned")
-    risk_score: int = Field(..., description="0-100 blended risk score. 0-34=GREEN, 35-69=YELLOW, 70-100=RED")
-    risk_tier: Literal["GREEN", "YELLOW", "RED"] = Field(
+    risk_score: int = Field(..., description="0-100 score blended over dimensions with usable evidence. 0-34=GREEN, 35-69=YELLOW, 70-100=RED; see verdict for INCONCLUSIVE")
+    risk_tier: RiskTier = Field(
         ...,
-        description="GREEN=safe to visit, YELLOW=proceed with caution, RED=do not visit",
+        description=(
+            "GREEN=safe to visit, YELLOW=proceed with caution, RED=do not visit, "
+            "INCONCLUSIVE=providers failed or returned no usable evidence — not safe, re-scan or review manually"
+        ),
     )
     vt_stats: VTStats
     threat_intel: ThreatIntelResult
@@ -175,7 +212,7 @@ class UrlScanResponse(BaseModel):
     dimensions_run: list[str]
 
 
-class HashScanResponse(BaseModel):
+class HashScanResponse(AssessmentFields):
     """Security verdict for a file identified by SHA-256 hash only (no file upload)."""
     sha256: str = Field(..., description="The SHA-256 hash that was looked up")
     known_to_vt: bool = Field(
@@ -187,9 +224,9 @@ class HashScanResponse(BaseModel):
     )
     risk_score: int = Field(
         ...,
-        description="0-100. When known_to_vt=False and no threat-intel hits, score is 0 (unknown, not clean)",
+        description="0-100. When known_to_vt=False and no threat-intel hits, verdict is INCONCLUSIVE (unknown, not clean)",
     )
-    risk_tier: Literal["GREEN", "YELLOW", "RED"]
+    risk_tier: RiskTier
     vt_stats: Optional[VTStats] = Field(None, description="None when known_to_vt is False")
     threat_intel: ThreatIntelResult
     dimensions_run: list[str]

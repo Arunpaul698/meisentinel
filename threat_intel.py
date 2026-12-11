@@ -1,5 +1,12 @@
 import asyncio
+import logging
 import httpx
+
+logger = logging.getLogger("meisentis.threat_intel")
+
+
+class LookupFailed(Exception):
+    """A single abuse.ch lookup could not be completed (network/HTTP/parse error)."""
 
 _TIMEOUT = 10  # abuse.ch APIs are fast; fail quickly rather than block the scan
 
@@ -29,8 +36,8 @@ async def _malwarebazaar(client: httpx.AsyncClient, sha256: str) -> list:
                 ),
                 "severity": "high",
             })
-    except Exception:
-        pass
+    except Exception as exc:
+        raise LookupFailed("MalwareBazaar") from exc
     return findings
 
 
@@ -55,8 +62,8 @@ async def _threatfox_hash(client: httpx.AsyncClient, sha256: str) -> list:
                     ),
                     "severity": "high",
                 })
-    except Exception:
-        pass
+    except Exception as exc:
+        raise LookupFailed("ThreatFox") from exc
     return findings
 
 
@@ -82,8 +89,8 @@ async def _urlhaus(client: httpx.AsyncClient, url: str) -> list:
                 ),
                 "severity": "high",
             })
-    except Exception:
-        pass
+    except Exception as exc:
+        raise LookupFailed("URLhaus") from exc
     return findings
 
 
@@ -108,14 +115,38 @@ async def _threatfox_url(client: httpx.AsyncClient, url: str) -> list:
                     ),
                     "severity": "high",
                 })
-    except Exception:
-        pass
+    except Exception as exc:
+        raise LookupFailed("ThreatFox") from exc
     return findings
 
 
-def _build_result(findings: list) -> dict:
+def _build_result(results: list) -> dict:
+    """Combine per-source results; failures are reported, never read as 'clean'.
+
+    status: "ok" (every lookup completed), "partial" (some failed),
+    "error" (all failed — no usable evidence).
+    """
+    findings, failed = [], []
+    for r in results:
+        if isinstance(r, Exception):
+            source = r.args[0] if isinstance(r, LookupFailed) and r.args else type(r).__name__
+            failed.append(source)
+            logger.warning("Threat-intel lookup failed: %s (%s)", source,
+                           type(r.__cause__ or r).__name__)
+        else:
+            findings.extend(r)
+    if failed and len(failed) == len(results):
+        status = "error"
+    elif failed:
+        status = "partial"
+    else:
+        status = "ok"
     score = min(100, sum(_SEV_WEIGHT.get(f["severity"], 0) for f in findings))
-    return {"findings": findings, "score_contribution": score}
+    result = {"findings": findings, "score_contribution": score, "status": status}
+    if failed:
+        result["sources_failed"] = sorted(set(failed))
+        result["reason"] = f"lookup failed: {', '.join(sorted(set(failed)))}"
+    return result
 
 
 async def lookup_hash(sha256: str) -> dict:
@@ -123,9 +154,9 @@ async def lookup_hash(sha256: str) -> dict:
         results = await asyncio.gather(
             _malwarebazaar(client, sha256),
             _threatfox_hash(client, sha256),
+            return_exceptions=True,
         )
-    findings = [f for group in results for f in group]
-    return _build_result(findings)
+    return _build_result(list(results))
 
 
 async def lookup_url(url: str) -> dict:
@@ -133,6 +164,6 @@ async def lookup_url(url: str) -> dict:
         results = await asyncio.gather(
             _urlhaus(client, url),
             _threatfox_url(client, url),
+            return_exceptions=True,
         )
-    findings = [f for group in results for f in group]
-    return _build_result(findings)
+    return _build_result(list(results))

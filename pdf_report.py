@@ -11,6 +11,8 @@ from reportlab.lib import colors
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
+from scoring import vt_subscore
+
 # ── Palette ──────────────────────────────────────────────────────────────────
 C_BG      = colors.HexColor("#0a0c0f")
 C_SURFACE = colors.HexColor("#111418")
@@ -159,15 +161,10 @@ def _dim_status(data, dtype: str):
 
 
 def _dim_score(data, dtype: str, vt_stats: dict) -> int:
-    """Return the blended score contribution for display."""
+    """Return the dimension's 0-100 sub-score for display."""
     if dtype == "vt":
-        if not vt_stats:
-            return 0
-        total = sum(vt_stats.values()) or 1
-        mal   = vt_stats.get("malicious",  0)
-        sus   = vt_stats.get("suspicious", 0)
-        raw   = min(100, round(((mal / total * 80) + (sus / total * 20)) * 100))
-        return round(raw * 0.50)
+        # Same logarithmic sub-score the risk score uses (scoring.py)
+        return vt_subscore(vt_stats) or 0
     if data is None:
         return 0
     return data.get("score_contribution", 0)
@@ -181,8 +178,9 @@ def generate_pdf(scan_data: dict) -> bytes:
     c.setTitle("Meisentis — Security Assessment Report")
 
     score   = scan_data.get("risk_score",  0)
-    label   = risk_label(score)
-    rcolor  = risk_color(score)
+    inconclusive = scan_data.get("verdict") == "INCONCLUSIVE"
+    label   = "INCONCLUSIVE" if inconclusive else risk_label(score)
+    rcolor  = C_MUTED if inconclusive else risk_color(score)
     target  = scan_data.get("target", "Unknown")
     stype   = scan_data.get("type",   "file").upper()
     summary = strip_markup(scan_data.get("summary", "No summary available."))
@@ -244,7 +242,8 @@ def generate_pdf(scan_data: dict) -> bytes:
     bdg_x, bdg_y = sx + 38 * mm, hero_bot + 20 * mm
     bdg_w, bdg_h = 36 * mm, 10 * mm
     draw_rect(c, bdg_x, bdg_y, bdg_w, bdg_h,
-              fill=colors.HexColor("#1a0a0a" if score >= 70 else "#1a1000" if score >= 35 else "#001a0f"),
+              fill=colors.HexColor("#14171a" if inconclusive else
+                                   "#1a0a0a" if score >= 70 else "#1a1000" if score >= 35 else "#001a0f"),
               stroke=rcolor)
     mono(c, label, bdg_x + bdg_w / 2, bdg_y + 3.2 * mm, size=9, color=rcolor, align="center")
 
