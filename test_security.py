@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 import rag  # noqa: E402
 import remediation  # noqa: E402
+import identity  # noqa: E402
 
 APP_DIR = os.path.dirname(os.path.abspath(main.__file__))
 
@@ -271,6 +272,53 @@ class TestRemediationSecretRedaction(unittest.TestCase):
         status = remediation.REMEDIATION_STATUS.pop(sid)
         self.assertNotIn(self.TOKEN, status["message"])
         self.assertNotIn(self.TOKEN, "\n".join(logs.output))
+
+
+
+class TestIdentity(unittest.TestCase):
+    """API-key tenant identity layer."""
+
+    KEYS = "acme:acme-key-0123456789abcdef,globex:globex-key-0123456789abcdef"
+
+    def setUp(self):
+        identity.configure_api_keys(self.KEYS)
+        self.addCleanup(identity.configure_api_keys, os.getenv("MEISENTIS_API_KEYS"))
+
+    def _req(self, headers=None, client=("203.0.113.9", 1234)):
+        from starlette.requests import Request
+        raw = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        return Request({"type": "http", "headers": raw, "client": client})
+
+    def test_parse_skips_invalid_and_reserved(self):
+        keys = identity.parse_api_keys(
+            "acme:acme-key-0123456789abcdef, bad tenant:k-0123456789abcdef, "
+            "anonymous:anon-key-0123456789abcdef, global:g-key-0123456789abcdef, "
+            "short:abc, nokey:, :orphan-key-0123456789")
+        self.assertEqual(keys, {"acme-key-0123456789abcdef": "acme"})
+
+    def test_known_key_resolves_tenant(self):
+        ident = identity.get_identity(self._req({"X-API-Key": "globex-key-0123456789abcdef"}))
+        self.assertEqual(ident.tenant_id, "globex")
+        self.assertTrue(ident.authenticated)
+
+    def test_unknown_key_rejected_not_downgraded(self):
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as cm:
+            identity.get_identity(self._req({"X-API-Key": "nope"}))
+        self.assertEqual(cm.exception.status_code, 401)
+
+    def test_anonymous_rate_key_is_per_ip_and_hashed(self):
+        a = identity.get_identity(self._req(client=("203.0.113.9", 1)))
+        b = identity.get_identity(self._req(client=("198.51.100.7", 1)))
+        self.assertEqual(a.tenant_id, identity.ANONYMOUS_TENANT)
+        self.assertNotEqual(a.rate_key, b.rate_key)
+        self.assertNotIn("203.0.113.9", a.rate_key)
+
+    def test_spoofed_xff_prefix_ignored(self):
+        # Proxy appends the real IP; the client-supplied left part is ignored.
+        a = identity.get_identity(self._req({"X-Forwarded-For": "1.1.1.1, 203.0.113.9"}))
+        b = identity.get_identity(self._req({"X-Forwarded-For": "8.8.8.8, 203.0.113.9"}))
+        self.assertEqual(a.rate_key, b.rate_key)
 
 
 if __name__ == "__main__":
