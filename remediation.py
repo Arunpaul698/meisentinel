@@ -129,26 +129,53 @@ def agent_egress_hosts() -> frozenset[str]:
     return sandbox.parse_hosts(os.getenv("MEISENTIS_AGENT_EGRESS_HOSTS", DEFAULT_AGENT_EGRESS_HOSTS))
 
 
+# Pinned to the version tested in the sandbox (installs with --ignore-scripts
+# using only registry.npmjs.org). Overrides must also be an exact version.
+DEFAULT_AGENT_PACKAGE = "ruflo@3.88.0"
+_PINNED_PACKAGE_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@\d+\.\d+\.\d+$")
+
+
+def agent_package() -> str:
+    package = os.getenv("MEISENTIS_AGENT_PACKAGE", "").strip() or DEFAULT_AGENT_PACKAGE
+    if not _PINNED_PACKAGE_RE.match(package):
+        logger.warning("MEISENTIS_AGENT_PACKAGE must be an exact version (name@x.y.z); using %s",
+                       DEFAULT_AGENT_PACKAGE)
+        return DEFAULT_AGENT_PACKAGE
+    return package
+
+
 def agent_argv(instruction: str) -> list[str]:
-    package = os.getenv("MEISENTIS_AGENT_PACKAGE", "ruflo").strip() or "ruflo"
-    return ["npx", "-y", package, "run", instruction]
+    return ["npx", "-y", agent_package(), "run", instruction]
 
 
 def _agent_bind_dirs(argv0: str) -> list[str]:
-    """Read-only install prefix of the agent's launcher (e.g. /opt/node22)."""
+    """Read-only install prefixes the agent launcher needs inside the sandbox.
+
+    Follows each symlink hop (e.g. /usr/local/bin/npx -> /opt/node22/bin/npx)
+    and keeps the <prefix> of every <prefix>/bin/<tool> outside /usr, which
+    is already mounted. npm's own package dir is covered by its prefix.
+    """
     found = shutil.which(argv0, path=sandbox.agent_env()["PATH"] + ":" + os.environ.get("PATH", ""))
-    if not found:
-        return []
-    prefix = os.path.dirname(os.path.dirname(os.path.realpath(found)))
-    if prefix in ("/", "/usr", "/usr/local") or prefix.startswith("/usr/"):
-        return []
-    return [prefix]
+    prefixes: list[str] = []
+    path, seen = os.path.abspath(found) if found else None, set()
+    while path and path not in seen and len(seen) < 10:
+        seen.add(path)
+        prefix = os.path.realpath(os.path.dirname(os.path.dirname(path)))
+        if not (prefix in ("/", "/usr") or prefix.startswith("/usr/")) and \
+                not any(prefix == p or prefix.startswith(p + "/") for p in prefixes):
+            prefixes.append(prefix)
+        if not os.path.islink(path):
+            break
+        path = os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
+    return prefixes
 
 
 async def run_agent(instruction: str, work_tree: str) -> tuple[int, str, str]:
     """Run the remediation agent in the sandbox. It never gets host credentials:
     only a dedicated, separately-provisioned LLM key if one is configured."""
-    env = {}
+    # Never run third-party npm install scripts (native addons would also
+    # try to download binaries from hosts outside the egress allowlist).
+    env = {"npm_config_ignore_scripts": "true"}
     agent_key = os.getenv("MEISENTIS_AGENT_ANTHROPIC_API_KEY", "")
     if agent_key:
         env["ANTHROPIC_API_KEY"] = agent_key

@@ -65,6 +65,36 @@ class TestSandboxHelpers(unittest.TestCase):
         self.assertNotIn(HOST_SECRET, json.dumps(env))
         self.assertEqual(env["HTTPS_PROXY"], sandbox.PROXY_URL)
 
+    def test_agent_package_is_pinned(self):
+        with patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": ""}):
+            self.assertEqual(remediation.agent_argv("x")[:3], ["npx", "-y", "ruflo@3.88.0"])
+        for bad in ("ruflo", "ruflo@latest", "ruflo@^3.0.0", "ruflo@3.88.0 --foo", "https://evil/x.tgz",
+                    "--package=evil", "ruflo@3.88.0;rm"):
+            with self.subTest(bad), patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": bad}):
+                self.assertEqual(remediation.agent_package(), "ruflo@3.88.0")
+        with patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": "@scope/agent@1.2.3"}):
+            self.assertEqual(remediation.agent_package(), "@scope/agent@1.2.3")
+
+    def test_agent_bind_dir_is_launcher_prefix(self):
+        d = _tmpdir(self)
+        os.makedirs(os.path.join(d, "bin"))
+        os.makedirs(os.path.join(d, "lib", "npm", "bin"))
+        target = os.path.join(d, "lib", "npm", "bin", "npx-cli.js")
+        open(target, "w").close()
+        os.chmod(target, 0o755)
+        os.symlink(target, os.path.join(d, "bin", "npx"))
+        with patch.dict(os.environ, {"PATH": os.path.join(d, "bin")}), \
+             patch.object(sandbox, "agent_env", return_value={"PATH": "/nonexistent"}):
+            self.assertEqual(remediation._agent_bind_dirs("npx"), [os.path.realpath(d)])
+        # A /usr/local/bin/npx-style link into another prefix binds that prefix.
+        link_dir = _tmpdir(self)
+        os.makedirs(os.path.join(link_dir, "bin"))
+        os.symlink(os.path.join(d, "bin", "npx"), os.path.join(link_dir, "bin", "npx"))
+        with patch.dict(os.environ, {"PATH": os.path.join(link_dir, "bin")}), \
+             patch.object(sandbox, "agent_env", return_value={"PATH": "/nonexistent"}):
+            self.assertEqual(remediation._agent_bind_dirs("npx"),
+                             [os.path.realpath(link_dir), os.path.realpath(d)])
+
     def test_forbidden_binds_rejected(self):
         for p in ("/", "/proc", "/etc/secrets", "/root", "/home/user", "/run/secrets"):
             with self.subTest(p), self.assertRaises(ValueError):
@@ -80,7 +110,8 @@ class TestSandboxHelpers(unittest.TestCase):
              patch.dict(os.environ, {"ANTHROPIC_API_KEY": HOST_SECRET,
                                      "MEISENTIS_AGENT_ANTHROPIC_API_KEY": "agent-only-key"}):
             asyncio.run(remediation.run_agent("fix", "/tmp"))
-        self.assertEqual(captured["env"], {"ANTHROPIC_API_KEY": "agent-only-key"})
+        self.assertEqual(captured["env"], {"ANTHROPIC_API_KEY": "agent-only-key",
+                                           "npm_config_ignore_scripts": "true"})
         self.assertIn("api.anthropic.com", captured["allowed_hosts"])
         self.assertNotIn("github.com", captured["allowed_hosts"])
 
