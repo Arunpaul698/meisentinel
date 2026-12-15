@@ -130,6 +130,7 @@ meisentinel/                              ← this repo (backend + frontend, one
 ├── main.py                ← FastAPI app, all endpoints, Claude call
 ├── scoring.py             ← risk score, floors, verdicts (pure)
 ├── secrets_scan.py        ← gitleaks secret detection (files)
+├── scripts/install_gitleaks.sh ← pinned, checksum-verified gitleaks install (Render build)
 ├── nuclei_scan.py         ← nuclei exposure checks (URLs, opt-in)
 ├── remediation.py         ← /scan/remediate pipeline (host-side git)
 ├── sandbox.py             ← agent sandbox runner + egress allowlist proxy
@@ -302,6 +303,9 @@ These deserve a slow re-read before any change:
 - Replace raw `httpx` Claude call with the `anthropic` SDK.
 - Add an external dependency to `requirements.txt`.
 - Change `Procfile`, `runtime.txt`, or anything affecting Render deploy.
+  (`scripts/install_gitleaks.sh` runs in Render's build command: keep the
+  version pin and SHA-256 check; bump both together, from the official
+  release checksums file.)
 - Modify `CNAME` (controls the live domain).
 - Change `GOOGLE_REDIRECT_URI`.
 - Introduce a database. `DATABASE_URL` is in `.env.example` for Tier B
