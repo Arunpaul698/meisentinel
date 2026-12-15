@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import unittest.mock
 from unittest.mock import AsyncMock, patch
+from pathlib import Path
 
 # Isolate the RAG DB and configure auth/CORS BEFORE importing main, since
 # main reads these at import time.
@@ -363,6 +364,17 @@ def _mock_scan_providers(testcase, vt_stats=None):
     return mocks
 
 
+def _private_chunk_dir(test):
+    """Give the test its own upload dir: main._CHUNK_DIR is a fixed path in the
+    system tempdir, so concurrent test runs would otherwise share sessions."""
+    d = Path(tempfile.mkdtemp(prefix="meisentis_chunks_"))
+    test.addCleanup(shutil.rmtree, d, True)
+    patcher = patch.object(main, "_CHUNK_DIR", d)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return d
+
+
 class TestChunkedUpload(unittest.TestCase):
     """/upload/chunk + /upload/finalize must stay inside _CHUNK_DIR and per-uploader."""
 
@@ -372,6 +384,7 @@ class TestChunkedUpload(unittest.TestCase):
 
     def setUp(self):
         self.mocks = _mock_scan_providers(self)
+        _private_chunk_dir(self)
         self.outside = tempfile.mkdtemp(prefix="meisentis_outside_")
         self.addCleanup(shutil.rmtree, self.outside, True)
 
@@ -558,7 +571,7 @@ class TestVirusTotalHashOnlyDefault(unittest.TestCase):
 
     def test_chunked_default_is_hash_only(self):
         sid = "vt-default-0001"
-        self.addCleanup(shutil.rmtree, main._CHUNK_DIR / sid, True)
+        _private_chunk_dir(self)
         self.client.post("/upload/chunk", data={"session_id": sid, "chunk_index": 0, "total_chunks": 1},
                          files={"chunk": ("f", b"data")})
         r = self.client.post("/upload/finalize", data={"session_id": sid, "filename": "f", "total_chunks": 1})
