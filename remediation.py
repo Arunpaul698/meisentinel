@@ -141,6 +141,13 @@ _PINNED_PACKAGE_RE = re.compile(r"^@anthropic-ai/claude-code@\d+\.\d+\.\d+$")
 AGENT_ALLOWED_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
 AGENT_DISALLOWED_TOOLS = "WebFetch,WebSearch"
 
+# Cost caps per remediation run (on top of the sandbox timeout and the
+# agent key's own spend limit). Upgrading a manifest and running its tests
+# doesn't need a large model; the dollar cap is enforced by the CLI.
+AGENT_MODEL = "claude-haiku-5-5"
+AGENT_MAX_TURNS = 30
+AGENT_MAX_BUDGET_USD = "2.00"
+
 # Runs inside the sandbox. $1 = pinned package, $2 = instruction; both are
 # passed as arguments, never interpolated into the script. With install
 # scripts off, the package's bin is a placeholder, so the CLI is started
@@ -149,6 +156,7 @@ _AGENT_LAUNCHER = r"""set -e
 npm install --ignore-scripts --no-audit --no-fund --no-save --silent --prefix "$HOME/agent-cli" "$1" >&2
 exec node "$HOME/agent-cli/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs" \
   -p --permission-mode acceptEdits \
+  --model "$5" --max-turns "$6" --max-budget-usd "$7" \
   --allowedTools "$3" --disallowedTools "$4" -- "$2"
 """
 
@@ -164,7 +172,8 @@ def agent_package() -> str:
 
 def agent_argv(instruction: str) -> list[str]:
     return ["sh", "-c", _AGENT_LAUNCHER, "meisentis-agent", agent_package(), instruction,
-            AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS]
+            AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS,
+            AGENT_MODEL, str(AGENT_MAX_TURNS), AGENT_MAX_BUDGET_USD]
 
 
 def _agent_bind_dirs(argv0: str) -> list[str]:
