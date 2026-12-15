@@ -66,14 +66,62 @@ class TestSandboxHelpers(unittest.TestCase):
         self.assertEqual(env["HTTPS_PROXY"], sandbox.PROXY_URL)
 
     def test_agent_package_is_pinned(self):
+        default = "@anthropic-ai/claude-code@2.1.345"
         with patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": ""}):
-            self.assertEqual(remediation.agent_argv("x")[:3], ["npx", "-y", "ruflo@3.88.0"])
-        for bad in ("ruflo", "ruflo@latest", "ruflo@^3.0.0", "ruflo@3.88.0 --foo", "https://evil/x.tgz",
-                    "--package=evil", "ruflo@3.88.0;rm"):
+            self.assertEqual(remediation.agent_package(), default)
+        for bad in ("@anthropic-ai/claude-code", "@anthropic-ai/claude-code@latest",
+                    "@anthropic-ai/claude-code@^2.1.0", "@anthropic-ai/claude-code@2.1.345 --foo",
+                    "@anthropic-ai/claude-code@2.1.345;rm", "https://evil/x.tgz", "--package=evil",
+                    "ruflo@3.88.0", "@scope/agent@1.2.3", "@anthropic-ai/claude-code-evil@1.0.0"):
             with self.subTest(bad), patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": bad}):
-                self.assertEqual(remediation.agent_package(), "ruflo@3.88.0")
-        with patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": "@scope/agent@1.2.3"}):
-            self.assertEqual(remediation.agent_package(), "@scope/agent@1.2.3")
+                self.assertEqual(remediation.agent_package(), default)
+        with patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": "@anthropic-ai/claude-code@2.2.0"}):
+            self.assertEqual(remediation.agent_package(), "@anthropic-ai/claude-code@2.2.0")
+
+    def test_agent_argv_passes_untrusted_values_as_arguments(self):
+        instruction = "Upgrade 'x'; $(touch /tmp/pwned) `id` \"$HOME\""
+        with patch.dict(os.environ, {"MEISENTIS_AGENT_PACKAGE": ""}):
+            argv = remediation.agent_argv(instruction)
+        self.assertEqual(argv[:2], ["sh", "-c"])
+        script = argv[2]
+        self.assertEqual(script, remediation._AGENT_LAUNCHER)  # fixed text, nothing interpolated
+        self.assertNotIn(instruction, script)
+        self.assertEqual(argv[4:], ["@anthropic-ai/claude-code@2.1.345", instruction,
+                                    "Read,Edit,Write,Glob,Grep,Bash", "WebFetch,WebSearch"])
+        self.assertIn("--ignore-scripts", script)
+        self.assertIn('-- "$2"', script)  # prompt can never be read as an option
+        self.assertNotIn("dangerously-skip-permissions", script)
+
+    def test_agent_launcher_runs_cli_with_restricted_tools(self):
+        """Run the real launcher script against stub npm/node and check what the CLI receives."""
+        d = _tmpdir(self)
+        bindir = os.path.join(d, "bin")
+        home = os.path.join(d, "home")
+        os.makedirs(bindir)
+        os.makedirs(home)
+        log = os.path.join(d, "log.json")
+        stub = ("#!%s\nimport json, os, sys\n"
+                "with open(%r, 'a') as f: f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + '\\n')\n"
+                % (PY, log))
+        for name in ("npm", "node"):
+            path = os.path.join(bindir, name)
+            with open(path, "w") as f:
+                f.write(stub)
+            os.chmod(path, 0o755)
+        instruction = "Upgrade 'x'; $(touch %s/pwned)" % d
+        argv = remediation.agent_argv(instruction)
+        subprocess.run(argv, env={"PATH": bindir + ":/usr/bin:/bin", "HOME": home}, check=True, timeout=30)
+        calls = [json.loads(line) for line in open(log)]
+        self.assertFalse(os.path.exists(os.path.join(d, "pwned")))
+        npm, node = calls
+        self.assertEqual(npm[0], "npm")
+        self.assertIn("--ignore-scripts", npm)
+        self.assertEqual(npm[-1], "@anthropic-ai/claude-code@2.1.345")
+        self.assertEqual(node[1], home + "/agent-cli/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs")
+        self.assertEqual(node[-2:], ["--", instruction])
+        self.assertEqual(node[node.index("--permission-mode") + 1], "acceptEdits")
+        self.assertEqual(node[node.index("--allowedTools") + 1], "Read,Edit,Write,Glob,Grep,Bash")
+        self.assertEqual(node[node.index("--disallowedTools") + 1], "WebFetch,WebSearch")
 
     def test_agent_bind_dir_is_launcher_prefix(self):
         d = _tmpdir(self)
@@ -111,7 +159,9 @@ class TestSandboxHelpers(unittest.TestCase):
                                      "MEISENTIS_AGENT_ANTHROPIC_API_KEY": "agent-only-key"}):
             asyncio.run(remediation.run_agent("fix", "/tmp"))
         self.assertEqual(captured["env"], {"ANTHROPIC_API_KEY": "agent-only-key",
-                                           "npm_config_ignore_scripts": "true"})
+                                           "npm_config_ignore_scripts": "true",
+                                           "DISABLE_AUTOUPDATER": "1",
+                                           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
         self.assertIn("api.anthropic.com", captured["allowed_hosts"])
         self.assertNotIn("github.com", captured["allowed_hosts"])
 
