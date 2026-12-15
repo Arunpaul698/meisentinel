@@ -129,23 +129,42 @@ def agent_egress_hosts() -> frozenset[str]:
     return sandbox.parse_hosts(os.getenv("MEISENTIS_AGENT_EGRESS_HOSTS", DEFAULT_AGENT_EGRESS_HOSTS))
 
 
-# Pinned to the version tested in the sandbox (installs with --ignore-scripts
-# using only registry.npmjs.org). Overrides must also be an exact version.
-DEFAULT_AGENT_PACKAGE = "ruflo@3.88.0"
-_PINNED_PACKAGE_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@\d+\.\d+\.\d+$")
+# The agent is the Claude Code CLI in headless (-p) mode, pinned to the
+# version tested in the sandbox. Installs with --ignore-scripts using only
+# registry.npmjs.org; overrides must be an exact version of the same package.
+AGENT_CLI_NAME = "@anthropic-ai/claude-code"
+DEFAULT_AGENT_PACKAGE = AGENT_CLI_NAME + "@2.1.345"
+_PINNED_PACKAGE_RE = re.compile(r"^@anthropic-ai/claude-code@\d+\.\d+\.\d+$")
+
+# Tools the agent may use without asking. Web tools are refused: WebSearch
+# runs on Anthropic's side and would bypass the sandbox's egress allowlist.
+AGENT_ALLOWED_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
+AGENT_DISALLOWED_TOOLS = "WebFetch,WebSearch"
+
+# Runs inside the sandbox. $1 = pinned package, $2 = instruction; both are
+# passed as arguments, never interpolated into the script. With install
+# scripts off, the package's bin is a placeholder, so the CLI is started
+# through its bundled cli-wrapper.cjs, which execs the platform binary.
+_AGENT_LAUNCHER = r"""set -e
+npm install --ignore-scripts --no-audit --no-fund --no-save --silent --prefix "$HOME/agent-cli" "$1" >&2
+exec node "$HOME/agent-cli/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs" \
+  -p --permission-mode acceptEdits \
+  --allowedTools "$3" --disallowedTools "$4" -- "$2"
+"""
 
 
 def agent_package() -> str:
     package = os.getenv("MEISENTIS_AGENT_PACKAGE", "").strip() or DEFAULT_AGENT_PACKAGE
     if not _PINNED_PACKAGE_RE.match(package):
-        logger.warning("MEISENTIS_AGENT_PACKAGE must be an exact version (name@x.y.z); using %s",
-                       DEFAULT_AGENT_PACKAGE)
+        logger.warning("MEISENTIS_AGENT_PACKAGE must be an exact %s version (%s@x.y.z); using %s",
+                       AGENT_CLI_NAME, AGENT_CLI_NAME, DEFAULT_AGENT_PACKAGE)
         return DEFAULT_AGENT_PACKAGE
     return package
 
 
 def agent_argv(instruction: str) -> list[str]:
-    return ["npx", "-y", agent_package(), "run", instruction]
+    return ["sh", "-c", _AGENT_LAUNCHER, "meisentis-agent", agent_package(), instruction,
+            AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS]
 
 
 def _agent_bind_dirs(argv0: str) -> list[str]:
@@ -175,14 +194,22 @@ async def run_agent(instruction: str, work_tree: str) -> tuple[int, str, str]:
     only a dedicated, separately-provisioned LLM key if one is configured."""
     # Never run third-party npm install scripts (native addons would also
     # try to download binaries from hosts outside the egress allowlist).
-    env = {"npm_config_ignore_scripts": "true"}
+    env = {
+        "npm_config_ignore_scripts": "true",
+        # No auto-update, telemetry or error reporting from inside the sandbox.
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
     agent_key = os.getenv("MEISENTIS_AGENT_ANTHROPIC_API_KEY", "")
     if agent_key:
         env["ANTHROPIC_API_KEY"] = agent_key
     argv = agent_argv(instruction)
+    binds: list[str] = []
+    for tool in (argv[0], "node", "npm"):
+        binds += [d for d in _agent_bind_dirs(tool) if d not in binds]
     return await sandbox.run_sandboxed(
         argv, work_dir=work_tree, allowed_hosts=agent_egress_hosts(), env=env,
-        timeout=sandbox_timeout(), extra_ro_binds=_agent_bind_dirs(argv[0]),
+        timeout=sandbox_timeout(), extra_ro_binds=binds,
     )
 
 

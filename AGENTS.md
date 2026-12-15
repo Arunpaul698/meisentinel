@@ -325,6 +325,12 @@ These deserve a slow re-read before any change:
   make remediation fall back to running unsandboxed when namespaces are
   unavailable. Host-side git must keep `--git-dir`/`--work-tree`
   separation, `_git_hardening()` and manifest-only commits.
+- Unpin the agent CLI (`@anthropic-ai/claude-code`, exact version in
+  `remediation.DEFAULT_AGENT_PACKAGE`), turn on npm install scripts for it,
+  give it WebFetch/WebSearch (WebSearch runs on Anthropic's side, outside
+  the egress allowlist) or `--dangerously-skip-permissions`, or interpolate
+  the instruction into the launcher script instead of passing it as an
+  argument.
 - Widen `PUBLIC_FRONTEND_FILES` (static mount allowlist) to anything that
   isn't a public frontend asset. The app root contains source and `.git`.
 - Upload files to VirusTotal by default. Hash-only is the default;
