@@ -153,8 +153,6 @@ meisentinel/                              ← this repo (backend + frontend, one
 ├── shared.js              ← shared nav + BACKEND constant
 ├── CNAME                  ← GitHub Pages → meisentis.com
 │
-├── Meisentis Landing Page _Standalone_.html  ← legacy standalone export
-│
 ├── Procfile               ← Render start command
 ├── runtime.txt            ← Python 3.11.9
 ├── requirements.txt       ← pinned versions
@@ -312,8 +310,9 @@ These deserve a slow re-read before any change:
   (future), but no code reads it. The current state model is deliberate.
 - Tighten or loosen the 32 MB `_VT_DIRECT_LIMIT` (VT free-tier upload cap;
   >32 MB falls back to hash-only VT lookup).
-- Touch `Meisentis Landing Page _Standalone_.html` — legacy standalone
-  export, not part of the live frontend.
+- Re-add the old standalone landing export (`Meisentis Landing Page
+  _Standalone_.html`, the AI SOC mock-up with pricing tiers). It was removed
+  because GitHub Pages served it at meisentis.com.
 - Reintroduce a CORS wildcard. CORS is an explicit origin allowlist
   (`MEISENTIS_CORS_ORIGINS`, default meisentis.com + www); `*` and `null`
   are rejected by `parse_cors_origins`. Adding origins is a config change.
