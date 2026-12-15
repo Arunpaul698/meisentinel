@@ -48,9 +48,27 @@ class TestSecretsProvider(unittest.TestCase):
 
     def test_unavailable_without_binary(self):
         self._env(MEISENTIS_GITLEAKS_PATH="")
-        with patch.object(secrets_scan.shutil, "which", return_value=None):
+        with patch.object(secrets_scan.shutil, "which", return_value=None), \
+             patch.object(secrets_scan, "BUNDLED_GITLEAKS", "/nonexistent/gitleaks"):
             r = asyncio.run(secrets_scan.scan_secrets(SECRET_FILE, "a.env"))
         self.assertEqual(r["status"], "unavailable")
+
+    def test_bundled_binary_used_when_present(self):
+        fake = _fake_binary(self, 'echo "[]" > report.json\n')
+        self._env(MEISENTIS_GITLEAKS_PATH="")
+        with patch.object(secrets_scan.shutil, "which", return_value=None), \
+             patch.object(secrets_scan, "BUNDLED_GITLEAKS", fake):
+            self.assertEqual(secrets_scan._binary(), fake)
+            r = asyncio.run(secrets_scan.scan_secrets(b"hello", "a.txt"))
+        self.assertEqual(r["status"], "ok")
+        # An explicit path still wins.
+        self._env(MEISENTIS_GITLEAKS_PATH="/explicit/gitleaks")
+        self.assertEqual(secrets_scan._binary(), "/explicit/gitleaks")
+
+    def test_bundled_binary_dir_is_not_served(self):
+        import main
+        r = TestClient(main.app).get("/bin/gitleaks")
+        self.assertEqual(r.status_code, 404)
 
     def test_disabled(self):
         self._env(MEISENTIS_ENABLE_GITLEAKS="0")
@@ -93,7 +111,8 @@ class TestSecretsProvider(unittest.TestCase):
         self.assertNotIn("do-not-leak", env)
         self.assertFalse(os.path.exists(open(os.path.join(out, "pwd")).read().strip()))
 
-    @unittest.skipUnless(os.getenv("MEISENTIS_GITLEAKS_PATH") or shutil.which("gitleaks"),
+    @unittest.skipUnless(os.getenv("MEISENTIS_GITLEAKS_PATH") or os.access(secrets_scan.BUNDLED_GITLEAKS, os.X_OK)
+                         or shutil.which("gitleaks"),
                          "gitleaks not installed")
     def test_real_gitleaks(self):
         import io

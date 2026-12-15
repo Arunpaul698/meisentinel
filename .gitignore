@@ -11,3 +11,6 @@ build/
 *.db
 *.sqlite
 *.sqlite3
+
+# gitleaks binary installed at build time by scripts/install_gitleaks.sh
+/bin/

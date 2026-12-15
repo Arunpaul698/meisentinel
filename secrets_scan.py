@@ -31,8 +31,17 @@ _MAX_FINDINGS = 50
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
+# Installed by scripts/install_gitleaks.sh (Render native runtime build).
+BUNDLED_GITLEAKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "gitleaks")
+
+
 def _binary() -> str | None:
-    return os.getenv("MEISENTIS_GITLEAKS_PATH") or shutil.which("gitleaks")
+    explicit = os.getenv("MEISENTIS_GITLEAKS_PATH")
+    if explicit:
+        return explicit
+    if os.path.isfile(BUNDLED_GITLEAKS) and os.access(BUNDLED_GITLEAKS, os.X_OK):
+        return BUNDLED_GITLEAKS
+    return shutil.which("gitleaks")
 
 
 def _enabled() -> bool:
