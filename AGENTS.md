@@ -331,6 +331,9 @@ These deserve a slow re-read before any change:
   the egress allowlist) or `--dangerously-skip-permissions`, or interpolate
   the instruction into the launcher script instead of passing it as an
   argument.
+  Keep its cost caps (`AGENT_MODEL`, `AGENT_MAX_TURNS`,
+  `AGENT_MAX_BUDGET_USD` in `remediation.py`); changing them is a product
+  decision.
 - Widen `PUBLIC_FRONTEND_FILES` (static mount allowlist) to anything that
   isn't a public frontend asset. The app root contains source and `.git`.
 - Upload files to VirusTotal by default. Hash-only is the default;

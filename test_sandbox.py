@@ -87,7 +87,8 @@ class TestSandboxHelpers(unittest.TestCase):
         self.assertEqual(script, remediation._AGENT_LAUNCHER)  # fixed text, nothing interpolated
         self.assertNotIn(instruction, script)
         self.assertEqual(argv[4:], ["@anthropic-ai/claude-code@2.1.345", instruction,
-                                    "Read,Edit,Write,Glob,Grep,Bash", "WebFetch,WebSearch"])
+                                    "Read,Edit,Write,Glob,Grep,Bash", "WebFetch,WebSearch",
+                                    "claude-haiku-5-5", "30", "2.00"])
         self.assertIn("--ignore-scripts", script)
         self.assertIn('-- "$2"', script)  # prompt can never be read as an option
         self.assertNotIn("dangerously-skip-permissions", script)
@@ -122,6 +123,10 @@ class TestSandboxHelpers(unittest.TestCase):
         self.assertEqual(node[node.index("--permission-mode") + 1], "acceptEdits")
         self.assertEqual(node[node.index("--allowedTools") + 1], "Read,Edit,Write,Glob,Grep,Bash")
         self.assertEqual(node[node.index("--disallowedTools") + 1], "WebFetch,WebSearch")
+        # Cost caps: pinned small model, turn limit, per-run dollar cap.
+        self.assertEqual(node[node.index("--model") + 1], "claude-haiku-5-5")
+        self.assertEqual(node[node.index("--max-turns") + 1], "30")
+        self.assertEqual(node[node.index("--max-budget-usd") + 1], "2.00")
 
     def test_agent_bind_dir_is_launcher_prefix(self):
         d = _tmpdir(self)
