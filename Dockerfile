@@ -6,7 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080
 
-# Install system dependencies (including osslsigncode, git, nodejs, and npm for background Ruflo agent runs)
+# Install system dependencies (including osslsigncode, git, nodejs, and npm for the sandboxed remediation agent (Claude Code CLI))
 RUN apt-get update && apt-get install -y --no-install-recommends \
     osslsigncode \
     ca-certificates \
