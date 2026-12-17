@@ -4,6 +4,7 @@ import hashlib
 import httpx
 import asyncio
 import json
+import logging
 import tempfile
 import shutil
 import secrets
@@ -33,16 +34,47 @@ from mcp_models import (
 app = FastAPI(title="SSA Agent MVP")
 rag_system = RagSystem()
 
+_cors_logger = logging.getLogger("meisentis.cors")
+
+DEFAULT_CORS_ORIGINS = ("https://meisentis.com", "https://www.meisentis.com")
+
+
+def parse_cors_origins(raw: Optional[str]) -> list[str]:
+    """Parse MEISENTIS_CORS_ORIGINS (comma-separated) into an explicit allowlist.
+
+    Wildcards are rejected: browsers must never be able to call this API from
+    arbitrary sites. Empty/unset → DEFAULT_CORS_ORIGINS.
+    """
+    if not raw or not raw.strip():
+        return list(DEFAULT_CORS_ORIGINS)
+    origins = []
+    for o in raw.split(","):
+        o = o.strip().rstrip("/")
+        if not o:
+            continue
+        if "*" in o or o.lower() == "null":
+            _cors_logger.warning("Ignoring disallowed CORS origin entry %r", o)
+            continue
+        origins.append(o)
+    return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+CORS_ALLOWED_ORIGINS = parse_cors_origins(os.getenv("MEISENTIS_CORS_ORIGINS"))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 VIRUSTOTAL_API_KEY   = os.getenv("VIRUSTOTAL_API_KEY",   "")
 ANTHROPIC_API_KEY    = os.getenv("ANTHROPIC_API_KEY",    "")
 MEISENTIS_MCP_TOKEN  = os.getenv("MEISENTIS_MCP_TOKEN",  "")
+# Required for /scan/remediate*: those endpoints run an autonomous agent with a
+# caller-supplied GitHub token. Unset → remediation is disabled (fail closed).
+MEISENTIS_ADMIN_TOKEN = os.getenv("MEISENTIS_ADMIN_TOKEN", "")
 GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID",     "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_FRONTEND_URL  = os.getenv("GOOGLE_FRONTEND_URL",  "https://meisentis.com/oauth.html")
@@ -59,6 +91,26 @@ def _require_mcp_token(
         return  # no token configured — open access (dev/local)
     if creds is None or creds.credentials != MEISENTIS_MCP_TOKEN:
         raise HTTPException(status_code=401, detail="Invalid or missing MCP token")
+
+
+def _require_admin_token(
+    creds: Annotated[Optional[HTTPAuthorizationCredentials], Security(_bearer)] = None,
+) -> None:
+    """Bearer auth for privileged endpoints (autonomous remediation).
+
+    Unlike the MCP token this FAILS CLOSED: if MEISENTIS_ADMIN_TOKEN is not
+    configured, the endpoint is disabled rather than open.
+    """
+    if not MEISENTIS_ADMIN_TOKEN:
+        raise HTTPException(status_code=503, detail="Remediation is disabled on this server")
+    if creds is None or not secrets.compare_digest(
+        creds.credentials.encode(), MEISENTIS_ADMIN_TOKEN.encode()
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 # ── VirusTotal ────────────────────────────────────────────────────────────────
@@ -558,7 +610,11 @@ class RemediationRequest(BaseModel):
 
 
 @app.post("/scan/remediate")
-async def trigger_remediation(payload: RemediationRequest, background_tasks: BackgroundTasks):
+async def trigger_remediation(
+    payload: RemediationRequest,
+    background_tasks: BackgroundTasks,
+    _: Annotated[None, Depends(_require_admin_token)],
+):
     if not payload.repo_url or not payload.manifest_path or not payload.github_token:
         raise HTTPException(400, "Missing required parameters")
     
@@ -582,7 +638,10 @@ async def trigger_remediation(payload: RemediationRequest, background_tasks: Bac
 
 
 @app.get("/scan/remediate/status")
-async def get_remediation_status(session_id: str):
+async def get_remediation_status(
+    session_id: str,
+    _: Annotated[None, Depends(_require_admin_token)],
+):
     if session_id not in REMEDIATION_STATUS:
         raise HTTPException(404, "Remediation session not found")
     return REMEDIATION_STATUS[session_id]
@@ -999,7 +1058,35 @@ mcp.mount()
 
 
 # ── Mount Static Frontend ─────────────────────────────────────────────────────
+# The app root also holds source code, .git, the RAG DB, etc., so only an
+# explicit allowlist of public frontend files is served. Anything else → 404.
 from fastapi.staticfiles import StaticFiles  # noqa: E402
+from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
 
-app.mount("/", StaticFiles(directory=os.path.dirname(__file__), html=True), name="static")
+PUBLIC_FRONTEND_FILES = frozenset({
+    "index.html",
+    "landing.html",
+    "portal.html",
+    "oauth.html",
+    "dashboard.html",
+    "rag.html",
+    "shared.js",
+})
+
+
+class PublicStaticFiles(StaticFiles):
+    """StaticFiles restricted to PUBLIC_FRONTEND_FILES (plus "/" → index.html)."""
+
+    async def get_response(self, path: str, scope):
+        norm = path.replace("\\", "/").strip("/")
+        if norm in ("", ".") or norm in PUBLIC_FRONTEND_FILES:
+            return await super().get_response(path, scope)
+        raise StarletteHTTPException(status_code=404)
+
+
+app.mount(
+    "/",
+    PublicStaticFiles(directory=os.path.dirname(os.path.abspath(__file__)), html=True),
+    name="static",
+)
 

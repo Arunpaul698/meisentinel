@@ -5,6 +5,7 @@ import tempfile
 import uuid
 import logging
 import asyncio
+import traceback
 import httpx
 from typing import Optional
 
@@ -16,6 +17,25 @@ logger.setLevel(logging.INFO)
 
 # A global dictionary to track session statuses in-memory
 REMEDIATION_STATUS = {}
+
+# Credentials embedded in URLs (e.g. https://x-access-token:<PAT>@github.com/...)
+_CRED_URL_RE = re.compile(r"(https?://)[^/\s@]+@")
+# Well-known GitHub token formats
+_GH_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+
+
+def redact_secrets(text, *secrets: str) -> str:
+    """Strip credentials from text before it is logged or returned to a client.
+
+    git echoes the authenticated remote URL in many error messages, so any
+    stderr/exception text from the pipeline must pass through here.
+    """
+    text = str(text)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    text = _CRED_URL_RE.sub(r"\1***@", text)
+    return _GH_TOKEN_RE.sub("***", text)
 
 
 def parse_github_nwo(repo_url: str) -> Optional[tuple[str, str]]:
@@ -60,6 +80,9 @@ async def execute_remediation_pipeline(
 ) -> None:
     """Clones the repository, scans for CVEs, executes Ruflo patching, pushes, and creates a GitHub PR."""
     REMEDIATION_STATUS[session_id] = {"status": "cloning", "progress": 10, "message": "Cloning repository..."}
+
+    def _r(text) -> str:
+        return redact_secrets(text, github_token)
     
     nwo = parse_github_nwo(repo_url)
     if not nwo:
@@ -78,8 +101,8 @@ async def execute_remediation_pipeline(
         # Clone target branch
         code, out, err = await run_git_command(["clone", "--depth", "1", "-b", branch, auth_url, tmp_dir], tempfile.gettempdir())
         if code != 0:
-            logger.error(f"Clone failed: {err}")
-            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Git clone failed: {err}"}
+            logger.error("Clone failed: %s", _r(err))
+            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Git clone failed: {_r(err)}"}
             return
 
         REMEDIATION_STATUS[session_id] = {"status": "scanning", "progress": 30, "message": "Scanning manifest for security vulnerabilities..."}
@@ -113,8 +136,8 @@ async def execute_remediation_pipeline(
         # Run Ruflo agent to execute self-healing updates
         code, out, err = await run_ruflo_command(instruction, tmp_dir)
         if code != 0:
-            logger.error(f"Ruflo execution failed: {err}\nStdout: {out}")
-            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Ruflo AI patching failed: {err}"}
+            logger.error("Ruflo execution failed: %s\nStdout: %s", _r(err), _r(out))
+            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Ruflo AI patching failed: {_r(err)}"}
             return
 
         # Check if changes were actually made
@@ -141,8 +164,8 @@ async def execute_remediation_pipeline(
         # Push to remote branch
         code, out, err = await run_git_command(["push", "origin", new_branch], tmp_dir)
         if code != 0:
-            logger.error(f"Push failed: {err}")
-            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Failed to push branch to GitHub: {err}"}
+            logger.error("Push failed: %s", _r(err))
+            REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Failed to push branch to GitHub: {_r(err)}"}
             return
 
         REMEDIATION_STATUS[session_id] = {"status": "submitting_pr", "progress": 90, "message": "Submitting Pull Request..."}
@@ -194,7 +217,7 @@ async def execute_remediation_pipeline(
                 }
                 logger.info(f"Pull Request created successfully: {pr_url}")
             else:
-                err_body = pr_resp.text
+                err_body = _r(pr_resp.text)
                 logger.error(f"PR creation failed with status {pr_resp.status_code}: {err_body}")
                 REMEDIATION_STATUS[session_id] = {
                     "status": "failed",
@@ -203,8 +226,8 @@ async def execute_remediation_pipeline(
                 }
 
     except Exception as e:
-        logger.error(f"Remediation pipeline crashed: {e}", exc_info=True)
-        REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Remediation pipeline error: {str(e)}"}
+        logger.error("Remediation pipeline crashed: %s", _r(traceback.format_exc()))
+        REMEDIATION_STATUS[session_id] = {"status": "failed", "progress": 0, "message": f"Remediation pipeline error: {_r(e)}"}
     finally:
         # Securely delete the temporary workspace directory
         if os.path.exists(tmp_dir):

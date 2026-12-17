@@ -5,6 +5,7 @@ import math
 import logging
 import httpx
 import re
+import tempfile
 from typing import Optional
 
 # Setup logger
@@ -16,9 +17,24 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
 
+def default_db_path() -> str:
+    """Location of the RAG SQLite DB.
+
+    Must live OUTSIDE the application directory: the app root is the static
+    frontend mount point, so a DB there risks being publicly downloadable.
+    Override with MEISENTIS_RAG_DB_PATH.
+    """
+    configured = os.getenv("MEISENTIS_RAG_DB_PATH", "").strip()
+    if configured:
+        return configured
+    return os.path.join(tempfile.gettempdir(), "meisentis_data", "meisentis_rag.db")
+
+
 class RagSystem:
-    def __init__(self, db_path: str = "meisentis_rag.db"):
-        self.db_path = db_path
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or default_db_path()
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        os.makedirs(parent, exist_ok=True)
         self._init_db()
 
     def _init_db(self):
